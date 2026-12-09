@@ -566,7 +566,9 @@ struct Model::Impl {
   std::atomic<bool> lost{false};
 
   Impl(const std::filesystem::path& root, ModelOptions options)
-      : weights(root), tokenizer(root), runtime(weights, options.quant) {}
+      : weights(root, options.transformer_override),
+        tokenizer(root),
+        runtime(weights, options.quant) {}
 
   double SelectLoras(const std::vector<Lora>& requested,
                      const CancellationCheck& cancelled) {

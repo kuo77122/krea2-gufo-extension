@@ -39,7 +39,8 @@ json::Value ReadJson(const std::filesystem::path& path);
 
 class Weights {
 public:
-  explicit Weights(const std::filesystem::path& root);
+  explicit Weights(const std::filesystem::path& root,
+                   const std::filesystem::path& transformer_override = {});
   const Weight& Get(std::string_view name) const;
   bool Contains(std::string_view name) const;
   void Prefetch(std::string_view prefix) const;
@@ -56,7 +57,8 @@ public:
 
 private:
   void Load(const std::filesystem::path& path, const std::string& prefix,
-            bool skip_visual = false, bool is_vae = false);
+            bool skip_visual = false, bool is_vae = false,
+            bool remap_comfy_dit = false);
   std::vector<std::shared_ptr<platform::ReadOnlyMappedFile>> mappings_;
   std::vector<std::span<const std::byte>> regions_;
   std::vector<core::GgufMappedRegion> files_;

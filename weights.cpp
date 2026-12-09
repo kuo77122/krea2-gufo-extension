@@ -81,6 +81,79 @@ SamplingConfig ReadSamplingConfig(const json::Value& index,
   return result;
 }
 
+std::string_view RemapComfyBlockSuffix(std::string_view suffix) {
+  static constexpr std::pair<std::string_view, std::string_view> kMap[] = {
+      {"attn.wq.weight", "attn.to_q.weight"},
+      {"attn.wk.weight", "attn.to_k.weight"},
+      {"attn.wv.weight", "attn.to_v.weight"},
+      {"attn.wo.weight", "attn.to_out.0.weight"},
+      {"attn.gate.weight", "attn.to_gate.weight"},
+      {"attn.qknorm.qnorm.scale", "attn.norm_q.weight"},
+      {"attn.qknorm.knorm.scale", "attn.norm_k.weight"},
+      {"mlp.gate.weight", "ff.gate.weight"},
+      {"mlp.up.weight", "ff.up.weight"},
+      {"mlp.down.weight", "ff.down.weight"},
+      {"prenorm.scale", "norm1.weight"},
+      {"postnorm.scale", "norm2.weight"},
+      {"mod.lin", "scale_shift_table"},
+  };
+  for (const auto& [src, dst] : kMap)
+    if (suffix == src)
+      return dst;
+  return suffix;
+}
+
+std::string RemapComfyDitName(std::string_view raw) {
+  std::string_view name = raw;
+  if (name.starts_with("model.diffusion_model."))
+    name.remove_prefix(std::string_view("model.diffusion_model.").size());
+  else if (name.starts_with("diffusion_model."))
+    name.remove_prefix(std::string_view("diffusion_model.").size());
+
+  static constexpr std::pair<std::string_view, std::string_view> kTopLevel[] = {
+      {"first.weight", "img_in.weight"},
+      {"first.bias", "img_in.bias"},
+      {"last.linear.weight", "final_layer.linear.weight"},
+      {"last.linear.bias", "final_layer.linear.bias"},
+      {"last.norm.scale", "final_layer.norm.weight"},
+      {"last.modulation.lin", "final_layer.scale_shift_table"},
+      {"tmlp.0.weight", "time_embed.linear_1.weight"},
+      {"tmlp.0.bias", "time_embed.linear_1.bias"},
+      {"tmlp.2.weight", "time_embed.linear_2.weight"},
+      {"tmlp.2.bias", "time_embed.linear_2.bias"},
+      {"tproj.1.weight", "time_mod_proj.weight"},
+      {"tproj.1.bias", "time_mod_proj.bias"},
+      {"txtmlp.0.scale", "txt_in.norm.weight"},
+      {"txtmlp.1.weight", "txt_in.linear_1.weight"},
+      {"txtmlp.1.bias", "txt_in.linear_1.bias"},
+      {"txtmlp.3.weight", "txt_in.linear_2.weight"},
+      {"txtmlp.3.bias", "txt_in.linear_2.bias"},
+      {"txtfusion.projector.weight", "text_fusion.projector.weight"},
+  };
+  for (const auto& [src, dst] : kTopLevel)
+    if (name == src)
+      return std::string(dst);
+
+  static constexpr std::pair<std::string_view, std::string_view> kBlocks[] = {
+      {"blocks.", "transformer_blocks."},
+      {"txtfusion.layerwise_blocks.", "text_fusion.layerwise_blocks."},
+      {"txtfusion.refiner_blocks.", "text_fusion.refiner_blocks."},
+  };
+  for (const auto& [src_prefix, dst_prefix] : kBlocks) {
+    if (!name.starts_with(src_prefix))
+      continue;
+    const auto rest = name.substr(src_prefix.size());
+    const auto dot = rest.find('.');
+    if (dot == std::string_view::npos)
+      break;
+    const auto index_str = rest.substr(0, dot);
+    const auto suffix = rest.substr(dot + 1);
+    return std::string(dst_prefix) + std::string(index_str) + "." +
+           std::string(RemapComfyBlockSuffix(suffix));
+  }
+  return std::string(name);
+}
+
 }  // namespace
 
 json::Value ReadJson(const std::filesystem::path& path) {
@@ -95,7 +168,8 @@ json::Value ReadJson(const std::filesystem::path& path) {
   return json::parse(data);
 }
 
-Weights::Weights(const std::filesystem::path& root) {
+Weights::Weights(const std::filesystem::path& root,
+                 const std::filesystem::path& transformer_override) {
   const auto index = ReadJson(root / "model_index.json");
   if (index.member_str("_class_name") != "Krea2Pipeline")
     throw std::runtime_error("expected a Krea2Pipeline Diffusers directory");
@@ -173,22 +247,20 @@ Weights::Weights(const std::filesystem::path& root) {
   const auto scheduler = ReadJson(root / "scheduler/scheduler_config.json");
   sampling_ = ReadSamplingConfig(index, scheduler);
 
-  // Load text_encoder (skip unused visual.* tensors) and transformer.
-  for (const auto& [component, filename, skip_visual] :
-       {std::tuple{"text_encoder", "model.safetensors", true},
-        std::tuple{"transformer", "diffusion_pytorch_model.safetensors",
-                   false}}) {
-    const auto single = root / component / filename;
+  const auto load_dir = [&](const std::filesystem::path& dir,
+                            const std::string& filename,
+                            const std::string& prefix, bool skip_visual,
+                            bool remap_comfy_dit) {
+    const auto single = dir / filename;
     if (std::filesystem::exists(single)) {
-      Load(single, std::string(component) + ".", skip_visual, false);
-      continue;
+      Load(single, prefix, skip_visual, false, remap_comfy_dit);
+      return;
     }
-    const auto manifest =
-        ReadJson(root / component / (std::string(filename) + ".index.json"));
+    const auto manifest = ReadJson(dir / (filename + ".index.json"));
     const auto* weight_map = manifest.find("weight_map");
     if (!weight_map || !weight_map->is_object())
-      throw std::runtime_error("missing safetensors weight map for " +
-                               std::string(component));
+      throw std::runtime_error("missing safetensors weight map in " +
+                               dir.string());
     std::set<std::string> shards;
     for (const auto& [name, file] : weight_map->members()) {
       (void)name;
@@ -198,8 +270,40 @@ Weights::Weights(const std::filesystem::path& root) {
       shards.insert(file.str());
     }
     for (const auto& shard : shards)
-      Load(root / component / shard, std::string(component) + ".", skip_visual,
+      Load(dir / shard, prefix, skip_visual, false, remap_comfy_dit);
+  };
+
+  // Load text_encoder (skip unused visual.* tensors).
+  load_dir(root / "text_encoder", "model.safetensors", "text_encoder.", true,
            false);
+
+  // Load transformer either from explicit override (single file or directory,
+  // Diffusers or ComfyUI format) or from root/transformer.
+  if (!transformer_override.empty()) {
+    if (!std::filesystem::exists(transformer_override))
+      throw std::runtime_error("Krea 2 transformer override not found: " +
+                               transformer_override.string());
+    if (std::filesystem::is_directory(transformer_override)) {
+      load_dir(transformer_override, "diffusion_pytorch_model.safetensors",
+               "transformer.", false, true);
+    } else {
+      Load(transformer_override, "transformer.", false, false, true);
+    }
+  } else {
+    load_dir(root / "transformer", "diffusion_pytorch_model.safetensors",
+             "transformer.", false, true);
+  }
+
+  for (std::string_view required :
+       {"transformer.img_in.weight",
+        "transformer.final_layer.linear.weight",
+        "transformer.transformer_blocks.0.attn.to_q.weight",
+        "transformer.transformer_blocks.27.attn.to_q.weight",
+        "transformer.text_fusion.projector.weight"}) {
+    if (!Contains(required))
+      throw std::runtime_error(
+          "Krea 2 transformer checkpoint missing required tensor: " +
+          std::string(required));
   }
 
   if (Contains("text_encoder.model.language_model.embed_tokens.weight")) {
@@ -211,11 +315,12 @@ Weights::Weights(const std::filesystem::path& root) {
         "cannot locate Qwen3-VL language_model.embed_tokens.weight");
   }
 
-  Load(root / "vae/diffusion_pytorch_model.safetensors", "vae.", false, true);
+  Load(root / "vae/diffusion_pytorch_model.safetensors", "vae.", false, true,
+       false);
 }
 
 void Weights::Load(const std::filesystem::path& path, const std::string& prefix,
-                   bool skip_visual, bool is_vae) {
+                   bool skip_visual, bool is_vae, bool remap_comfy_dit) {
   std::string open_error;
   auto mapped = std::make_shared<platform::ReadOnlyMappedFile>(
       platform::ReadOnlyMappedFile::Open(path, &open_error));
@@ -233,7 +338,8 @@ void Weights::Load(const std::filesystem::path& path, const std::string& prefix,
     throw std::runtime_error(path.string() + ": " + error.what());
   }
   for (const auto& entry : header.tensors) {
-    const auto& name = entry.name;
+    const std::string name =
+        remap_comfy_dit ? RemapComfyDitName(entry.name) : entry.name;
     if (skip_visual &&
         (name.starts_with("visual.") || name.starts_with("model.visual."))) {
       continue;
@@ -246,14 +352,22 @@ void Weights::Load(const std::filesystem::path& path, const std::string& prefix,
         entry.dtype != safetensors::Dtype::kF32)
       throw std::runtime_error("unsupported Krea 2 weight dtype " +
                                std::string(safetensors::Name(entry.dtype)) +
-                               " for " + name);
+                               " for " + entry.name);
     if (entry.begin == entry.end)
-      throw std::runtime_error(path.string() + ": " + name +
+      throw std::runtime_error(path.string() + ": " + entry.name +
                                ": tensor has no elements");
     Weight weight;
     weight.bf16 = entry.dtype == safetensors::Dtype::kBF16;
     for (const auto dim : entry.shape)
       weight.shape.push_back(static_cast<int>(dim));
+    // ComfyUI stores block scale_shift_table (`mod.lin`) as flat [36864].
+    if (remap_comfy_dit && weight.shape.size() == 1) {
+      if (name.ends_with(".scale_shift_table") && weight.shape[0] == 36864)
+        weight.shape = {6, 6144};
+      else if (name == "final_layer.scale_shift_table" &&
+               weight.shape[0] == 12288)
+        weight.shape = {2, 6144};
+    }
     // Collapse 5D VAE causal Conv3d weights [C_out, C_in, k_t, k_h, k_w] into
     // 4D Conv2d [C_out, C_in, k_h, k_w] taking slice t = k_t - 1.
     if (is_vae && weight.shape.size() == 5) {

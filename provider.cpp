@@ -59,6 +59,13 @@ ModelOptions ParseOptions(const ext::ParsedOptions& options) {
       }
     }
   }
+  if (const auto it = options.find("--krea2-transformer");
+      it != options.end()) {
+    if (const auto* p = std::get_if<std::string>(&it->second);
+        p && !p->empty()) {
+      result.transformer_override = *p;
+    }
+  }
   return result;
 }
 

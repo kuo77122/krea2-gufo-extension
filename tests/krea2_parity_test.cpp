@@ -23,6 +23,7 @@ int main(int argc, char** argv) {
   int runs = 1;
   std::string lora_path;
   float lora_scale = 1.0F;
+  std::filesystem::path transformer_override;
   gufo::models::krea2::QuantMode quant = gufo::models::krea2::QuantMode::kBf16;
 
   for (int i = 1; i < argc; ++i) {
@@ -53,6 +54,8 @@ int main(int argc, char** argv) {
       lora_path = argv[++i];
     else if (arg == "--lora-scale" && i + 1 < argc)
       lora_scale = std::stof(argv[++i]);
+    else if (arg == "--transformer" && i + 1 < argc)
+      transformer_override = argv[++i];
   }
 
   if (!std::filesystem::exists(model_root / "model_index.json")) {
@@ -62,7 +65,9 @@ int main(int argc, char** argv) {
   }
 
   try {
-    gufo::models::krea2::Model model(model_root, {.quant = quant});
+    gufo::models::krea2::Model model(
+        model_root,
+        {.quant = quant, .transformer_override = transformer_override});
 
     // Quick tokenizer sanity check.
     const auto ids = model.Tokenize(prompt);

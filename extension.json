@@ -1,7 +1,7 @@
 {
   "schema": 1,
   "name": "krea2",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "api_version": ">= 0.3.73",
   "entry": "krea2_register",
   "registration_target": "gufo_krea2",
@@ -46,6 +46,17 @@
         "krea2"
       ],
       "help": "DiT linear projection precision: bf16 (default) or int8 (W8A8 WMMA)"
+    },
+    {
+      "name": "--krea2-transformer",
+      "type": "string",
+      "commands": [
+        "serve image"
+      ],
+      "providers": [
+        "krea2"
+      ],
+      "help": "Optional single-file or directory DiT safetensors override (Diffusers or ComfyUI format)"
     }
   ],
   "targets": {

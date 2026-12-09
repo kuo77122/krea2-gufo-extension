@@ -31,6 +31,7 @@ enum class QuantMode : std::uint8_t {
 
 struct ModelOptions {
   QuantMode quant{QuantMode::kBf16};
+  std::filesystem::path transformer_override;
 };
 
 Image DecodeImage(std::span<const std::uint8_t> bytes);

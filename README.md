@@ -43,8 +43,9 @@ Verified layer-by-layer on identical prompt & initial latent noise (`seed 42`, `
   - Native 4:1 GQA FlashAttention-2 (`FusedAttentionGqa`) using BF16 WMMA for both `QK^T` and `P@V`, hardware `exp2f`, bank-conflict-free LDS, and fused `sigmoid(gate)` epilogue.
   - Fused `ZeroRmsRotary128` directly into head-major layout and fused `GateResidualZeroRmsModulate6144`.
   - Optional per-row symmetric W8A8 INT8 WMMA (`--krea2-quant int8`, `v_wmma_i32_16x16x16_iu8_w32`) on the 28 DiT blocks, saving **11.3 GiB VRAM**.
-- **Native LoRA & Img2Img Support:**
-  - Supports `--lora name=path.safetensors`, `/sdapi/v1/loras`, PEFT/ComfyUI/DoRA adapters (verified with official `krea/Krea-2-LoRA-darkbrush`, 264 targets), `init_image` + `strength` img2img, and CFG (`guidance_scale`) for Krea 2 Raw.
+- **Native LoRA, Img2Img & Single-File ComfyUI DiT Override:**
+  - Supports `--lora name=path.safetensors`, `/sdapi/v1/loras`, Diffusers and ComfyUI PEFT/DoRA adapters (`transformer_blocks.*` and `blocks.*` / `txtfusion.*`, verified with `krea/Krea-2-LoRA-darkbrush`, 264 targets, as well as ComfyUI-layout LoRAs), `init_image` + `strength` img2img, and CFG (`guidance_scale`) for Krea 2 Raw.
+  - Supports `--krea2-transformer /path/to/dit.safetensors` to swap only the DiT weights with any Diffusers or ComfyUI single-file checkpoint (`model.diffusion_model.*`, `diffusion_model.*`, or bare `blocks.*`) while reusing the base Qwen3-VL text encoder, tokenizer, and VAE without duplicating files.
 
 ## Build
 
@@ -78,6 +79,14 @@ gufo serve image \
   -m /path/to/Krea-2-Turbo \
   --served-model-name "Krea-2-Turbo" \
   --krea2-quant int8 \
+  -i 127.0.0.1 -p 8094
+
+# Swap in a ComfyUI / Diffusers single-file DiT checkpoint (reusing base text encoder + VAE):
+gufo serve image \
+  -m /path/to/Krea-2-Turbo \
+  --krea2-transformer /path/to/custom-krea2-dit.safetensors \
+  --served-model-name "Krea-2-Custom" \
+  --krea2-quant bf16 \
   -i 127.0.0.1 -p 8094
 ```
 
