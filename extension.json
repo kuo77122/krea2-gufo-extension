@@ -1,0 +1,72 @@
+{
+  "schema": 1,
+  "name": "krea2",
+  "version": "0.1.0",
+  "api_version": ">= 0.3.73",
+  "entry": "krea2_register",
+  "registration_target": "gufo_krea2",
+  "depends": [],
+  "platforms": [
+    "linux"
+  ],
+  "packages": [
+    {
+      "name": "icu-uc",
+      "pkg_config": "icu-uc"
+    },
+    {
+      "name": "icu-i18n",
+      "pkg_config": "icu-i18n"
+    }
+  ],
+  "providers": [
+    {
+      "id": "krea2",
+      "capability": "image_generation",
+      "keys": [
+        "safetensors:krea2",
+        "safetensors:Krea2Pipeline"
+      ],
+      "model_ids": [
+        "krea-2-turbo",
+        "krea-2-raw"
+      ],
+      "target": "gufo_krea2_hip",
+      "entry": "krea2_provider_register"
+    }
+  ],
+  "options": [
+    {
+      "name": "--krea2-quant",
+      "type": "string",
+      "commands": [
+        "serve image"
+      ],
+      "providers": [
+        "krea2"
+      ],
+      "help": "DiT linear projection precision: bf16 (default) or int8 (W8A8 WMMA)"
+    }
+  ],
+  "targets": {
+    "gufo_krea2": {
+      "requires": []
+    },
+    "gufo_krea2_hip": {
+      "requires": [
+        "hip"
+      ]
+    },
+    "krea2_parity_test": {
+      "requires": [
+        "testing",
+        "hip"
+      ],
+      "role": "test"
+    }
+  },
+  "licenses": [
+    "LICENSE",
+    "LICENSES/gufo.txt"
+  ]
+}
