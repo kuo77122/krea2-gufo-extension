@@ -337,6 +337,49 @@ void Weights::Load(const std::filesystem::path& path, const std::string& prefix,
   } catch (const safetensors::Error& error) {
     throw std::runtime_error(path.string() + ": " + error.what());
   }
+  using safetensors::Dtype;
+  const char* payload = static_cast<const char*>(data) + header.payload_offset;
+  std::map<std::string_view, const safetensors::Tensor*, std::less<>> tensors;
+  for (const auto& entry : header.tensors)
+    tensors.emplace(entry.name, &entry);
+  const auto lookup = [&](const std::string& key) -> const safetensors::Tensor* {
+    const auto it = tensors.find(key);
+    return it == tensors.end() ? nullptr : it->second;
+  };
+  const json::Value quant_metadata = [&] {
+    if (remap_comfy_dit)
+      for (const auto& [key, value] : header.metadata)
+        if (key == "_quantization_metadata") {
+          auto metadata = json::parse(value);
+          const auto* layers = metadata.find("layers");
+          if (metadata.member_str("format_version") != "1.0" ||
+              !layers || !layers->is_object())
+            throw std::runtime_error(path.string() +
+                                     ": unsupported ConvRot metadata version");
+          return metadata;
+        }
+    return json::Value{};
+  }();
+  const auto* quant_layers = quant_metadata.find("layers");
+  const auto validate_convrot = [](const json::Value& marker,
+                                   std::string_view name) {
+    const auto* rotate = marker.find("convrot");
+    const auto* group = marker.find("convrot_groupsize");
+    const auto* full = marker.find("full_precision_matrix_mult");
+    if (marker.member_str("format") != "int8_tensorwise" ||
+        !rotate || !rotate->is_bool() || !rotate->as_bool() ||
+        !group || !group->is_number() || group->as_double() != 256 ||
+        (full && (!full->is_bool() || full->as_bool())))
+      throw std::runtime_error("unsupported Krea 2 ConvRot format for " +
+                               std::string(name));
+  };
+  if (quant_layers)
+    for (const auto& [layer, marker] : quant_layers->members()) {
+      validate_convrot(marker, layer);
+      const auto* weight = lookup(layer + ".weight");
+      if (!weight || weight->dtype != Dtype::kI8)
+        throw std::runtime_error("missing Krea 2 ConvRot INT8 weight for " + layer);
+    }
   for (const auto& entry : header.tensors) {
     const std::string name =
         remap_comfy_dit ? RemapComfyDitName(entry.name) : entry.name;
@@ -348,8 +391,22 @@ void Weights::Load(const std::filesystem::path& path, const std::string& prefix,
     if (is_vae && name.find(".time_conv.") != std::string::npos) {
       continue;
     }
-    if (entry.dtype != safetensors::Dtype::kBF16 &&
-        entry.dtype != safetensors::Dtype::kF32)
+    if (remap_comfy_dit &&
+        (entry.name.ends_with(".comfy_quant") ||
+         entry.name.ends_with(".weight_scale"))) {
+      const std::string_view suffix = entry.name.ends_with(".comfy_quant")
+                                          ? ".comfy_quant" : ".weight_scale";
+      const auto* base =
+          lookup(entry.name.substr(0, entry.name.size() - suffix.size()) +
+                 ".weight");
+      if (!base || base->dtype != Dtype::kI8)
+        throw std::runtime_error("unexpected Krea 2 quantization tensor " +
+                                 entry.name);
+      continue;
+    }
+    const bool convrot = remap_comfy_dit && entry.dtype == Dtype::kI8 &&
+                         entry.name.ends_with(".weight");
+    if (!convrot && entry.dtype != Dtype::kBF16 && entry.dtype != Dtype::kF32)
       throw std::runtime_error("unsupported Krea 2 weight dtype " +
                                std::string(safetensors::Name(entry.dtype)) +
                                " for " + entry.name);
@@ -358,6 +415,28 @@ void Weights::Load(const std::filesystem::path& path, const std::string& prefix,
                                ": tensor has no elements");
     Weight weight;
     weight.bf16 = entry.dtype == safetensors::Dtype::kBF16;
+    if (convrot) {
+      const auto layer = entry.name.substr(0, entry.name.size() - 7);
+      const auto* marker = lookup(layer + ".comfy_quant");
+      const auto* scales = lookup(layer + ".weight_scale");
+      if (entry.shape.size() != 2 || entry.shape[0] < 256 ||
+          entry.shape[0] % 128 != 0 || entry.shape[1] == 0 ||
+          entry.shape[1] % 256 != 0 || lookup(layer + ".bias") ||
+          !scales || scales->dtype != Dtype::kF32 ||
+          scales->shape != std::vector<std::uint64_t>{entry.shape[0], 1} ||
+          !marker || marker->dtype != Dtype::kU8 || marker->shape.size() != 1 ||
+          marker->begin == marker->end ||
+          (quant_layers && !quant_layers->find(layer)))
+        throw std::runtime_error("invalid Krea 2 ConvRot layout for " + entry.name);
+      try {
+        validate_convrot(json::parse(std::string_view(
+                             payload + marker->begin, marker->end - marker->begin)),
+                         entry.name);
+      } catch (const std::exception& error) {
+        throw std::runtime_error(entry.name + ": " + error.what());
+      }
+      weight.convrot_scales = payload + scales->begin;
+    }
     for (const auto dim : entry.shape)
       weight.shape.push_back(static_cast<int>(dim));
     // ComfyUI stores block scale_shift_table (`mod.lin`) as flat [36864].

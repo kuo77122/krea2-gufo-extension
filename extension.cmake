@@ -86,3 +86,15 @@ if(TARGET krea2_parity_test)
     LABELS "krea2;hip;gpu" SKIP_RETURN_CODE 77)
   add_dependencies(krea2_tests krea2_parity_test)
 endif()
+
+gufo_extension_target(
+  NAME krea2_convrot_test
+  SOURCES tests/krea2_convrot_test.cpp
+  LINK_LIBRARIES gufo_krea2_hip hip::host
+)
+if(TARGET krea2_convrot_test)
+  add_test(NAME krea2.convrot COMMAND krea2_convrot_test)
+  set_tests_properties(krea2.convrot PROPERTIES
+    LABELS "krea2;hip;gpu" SKIP_RETURN_CODE 77)
+  add_dependencies(krea2_tests krea2_convrot_test)
+endif()

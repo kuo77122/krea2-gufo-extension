@@ -35,6 +35,12 @@ bool DenseSwiGlu(const std::uint16_t* gate, const std::uint16_t* up,
 
 void QuantizePackInt8(const std::uint16_t* input, std::int8_t* output,
                       float* scales, int rows, int cols, hipStream_t stream);
+void PackInt8(const std::int8_t* input, std::int8_t* output, int rows,
+              int cols, hipStream_t stream);
+void RotateConvRot256(const std::uint16_t* input, std::uint16_t* output,
+                      int rows, int cols, hipStream_t stream);
+void QuantizePackConvRot(const std::uint16_t* input, std::int8_t* output,
+                         float* scales, int rows, int cols, hipStream_t stream);
 bool DenseInt8(const std::int8_t* weights, const float* w_scales,
                const std::int8_t* input, const float* x_scales,
                std::uint16_t* output, int rows, int channels, int inner,
@@ -78,6 +84,7 @@ struct Matrix {
   int cols{0};
   bool packed{false};
   bool int8{false};
+  bool convrot{false};
   std::size_t size() const { return static_cast<std::size_t>(rows) * cols; }
   std::size_t byte_size() const {
     return size() * (int8 ? 1U : 2U) +
@@ -218,7 +225,7 @@ private:
   };
   Matrix Raw(std::size_t bytes);
   Matrix PackedInput(const Matrix& x);
-  Matrix PackedInt8Input(const Matrix& x);
+  Matrix PackedInt8Input(const Matrix& x, bool convrot);
   void UploadMapped(void* device, const void* host, std::size_t bytes);
   StagedWeight Stage(const krea2::Weight& w);
   bool UploadGroup(std::string_view prefix);

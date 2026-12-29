@@ -830,6 +830,11 @@ struct Runtime::Pool {
 
 Runtime::Runtime(const Weights& weights, QuantMode quant)
     : pool_(std::make_shared<Pool>()), weights_(weights), quant_(quant) {
+  if (quant == QuantMode::kInt8)
+    for (const auto& [name, weight] : weights_.Group("transformer."))
+      if (weight->convrot_scales)
+        throw std::invalid_argument(
+            "Krea 2 ConvRot is already INT8; omit --krea2-quant int8");
   Check(hipStreamCreateWithFlags(&stream_, hipStreamNonBlocking));
   try {
     BlasCheck(hipblasCreate(&blas_));
@@ -935,6 +940,9 @@ Matrix Runtime::WeightFloat(std::string_view name) {
   if (auto it = float_weights_.find(name); it != float_weights_.end())
     return it->second;
   const auto& w = weights_.Get(name);
+  if (w.convrot_scales)
+    throw std::logic_error("cannot read native ConvRot weight as float: " +
+                           std::string(name));
   const int rows = w.shape.empty() ? 1 : w.shape[0];
   std::size_t elems = 1;
   for (int d : w.shape)
@@ -987,6 +995,16 @@ Runtime::StagedWeight Runtime::Stage(const krea2::Weight& w) {
     count *= static_cast<std::size_t>(d);
   if (count / rows > static_cast<std::size_t>(std::numeric_limits<int>::max()))
     throw std::runtime_error("Krea 2 weight exceeds matrix dimensions");
+  if (w.convrot_scales) {
+    auto packed = Raw(count);
+    auto scales = Raw(static_cast<std::size_t>(rows) * sizeof(float));
+    packed.rows = rows;
+    packed.cols = static_cast<int>(count / rows);
+    packed.packed = packed.int8 = packed.convrot = true;
+    packed.scale_owner = std::move(scales.owner);
+    packed.scales = reinterpret_cast<float*>(scales.data);
+    return {std::move(packed), Raw(count)};
+  }
   StagedWeight target{.m = New(rows, static_cast<int>(count / rows)), .raw = {}};
   if (!w.bf16 || w.temporal_kernel > 1)
     target.raw = Raw(w.bytes);
@@ -1015,7 +1033,9 @@ bool Runtime::UploadGroup(std::string_view prefix) {
   for (const auto& [name, w] : weights_.Group(prefix)) {
     if (device_weights_.contains(name))
       continue;
-    const auto bytes = w->bf16 ? w->bytes : w->bytes + w->bytes / 2;
+    const auto bytes = w->convrot_scales
+                           ? w->bytes * 2 + w->shape[0] * sizeof(float)
+                           : (w->bf16 ? w->bytes : w->bytes + w->bytes / 2);
     if (!staged.empty() &&
         bytes > kBatchBytes - std::min(staged_bytes, kBatchBytes))
       flush();
@@ -1024,7 +1044,8 @@ bool Runtime::UploadGroup(std::string_view prefix) {
     staged.emplace_back(name, w, std::move(target));
     staged_bytes += bytes;
     if (!uploader->Copy(w->file, w->offset, w->bytes, destination, &error))
-      break;
+      throw std::runtime_error("Krea 2 weight upload failed for " +
+                               std::string(name) + ": " + error);
   }
   flush();
   return true;
@@ -1035,6 +1056,17 @@ Matrix Runtime::Store(std::string_view name, const krea2::Weight& w,
   Matrix m = std::move(target.m);
   const int rows = m.rows, cols = m.cols;
   const auto count = static_cast<std::size_t>(rows) * cols;
+  if (m.convrot) {
+    PackInt8(reinterpret_cast<const std::int8_t*>(target.raw.data),
+             reinterpret_cast<std::int8_t*>(m.data), rows, cols, stream_);
+    Check(hipGetLastError());
+    UploadMapped(m.scales, w.convrot_scales,
+                 static_cast<std::size_t>(rows) * sizeof(float));
+    Synchronize();
+    weight_bytes_ += m.byte_size();
+    device_weights_.emplace(std::string(name), m);
+    return m;
+  }
   if (target.raw.data) {
     if (w.temporal_kernel > 1 && !w.bf16) {
       const int hw = w.shape[2] * w.shape[3];
@@ -1142,6 +1174,10 @@ void Runtime::MergeLoras(Matrix& weight, std::span<const LoraTerm> terms) {
 
 std::vector<std::string> Runtime::SetLoras(
     std::map<std::string, std::vector<LoraTerm>, std::less<>> terms) {
+  for (const auto& entry : terms)
+    if (weights_.Get(entry.first).convrot_scales)
+      throw std::invalid_argument("LoRA on native ConvRot is not supported: " +
+                                  entry.first);
   std::vector<std::string> rebuild;
   const auto drop = [&](const std::string& name) {
     const auto it = device_weights_.find(name);
@@ -1197,7 +1233,9 @@ std::size_t Runtime::MissingBytes(std::string_view prefix) const {
   std::size_t bytes = 0;
   for (const auto& [name, w] : weights_.Group(prefix))
     if (!device_weights_.contains(name))
-      bytes += w->bytes / (w->bf16 ? 1 : 2);
+      bytes += w->convrot_scales
+                   ? w->bytes + w->shape[0] * sizeof(float)
+                   : w->bytes / (w->bf16 ? 1 : 2);
   return bytes;
 }
 
@@ -1228,11 +1266,11 @@ Matrix Runtime::PackedInput(const Matrix& x) {
   return packed_input_;
 }
 
-Matrix Runtime::PackedInt8Input(const Matrix& x) {
-  if (x.int8 && x.packed)
-    return x;
+Matrix Runtime::PackedInt8Input(const Matrix& x, bool convrot) {
+  if (x.packed)
+    throw std::logic_error("Krea 2 INT8 projection requires row-major BF16 input");
   if (int8_source_.data != x.data || int8_source_.rows != x.rows ||
-      int8_source_.cols != x.cols) {
+      int8_source_.cols != x.cols || int8_input_.convrot != convrot) {
     auto qbuf = Raw(x.size());
     auto sbuf = Raw(static_cast<std::size_t>(x.rows) * sizeof(float));
     Matrix q;
@@ -1244,8 +1282,15 @@ Matrix Runtime::PackedInt8Input(const Matrix& x) {
     q.cols = x.cols;
     q.packed = true;
     q.int8 = true;
-    QuantizePackInt8(x.data, reinterpret_cast<std::int8_t*>(q.data), q.scales,
-                     x.rows, x.cols, stream_);
+    q.convrot = convrot;
+    auto* output = reinterpret_cast<std::int8_t*>(q.data);
+    if (convrot) {
+      auto rotated = New(x.rows, x.cols);
+      RotateConvRot256(x.data, rotated.data, x.rows, x.cols, stream_);
+      QuantizePackConvRot(rotated.data, output, q.scales, x.rows, x.cols, stream_);
+    } else {
+      QuantizePackInt8(x.data, output, q.scales, x.rows, x.cols, stream_);
+    }
     int8_source_ = x;
     int8_input_ = std::move(q);
   }
@@ -1261,7 +1306,7 @@ void Runtime::Matmul(const Matrix& x, const Matrix& w, Matrix& output,
   if (w.int8) {
     if (bias)
       throw std::logic_error("Krea 2 INT8 projection does not support bias");
-    const auto qx = PackedInt8Input(x);
+    const auto qx = PackedInt8Input(x, w.convrot);
     if (!DenseInt8(reinterpret_cast<const std::int8_t*>(w.data), w.scales,
                    reinterpret_cast<const std::int8_t*>(qx.data), qx.scales,
                    output.data, x.rows, w.rows, x.cols, stream_))
@@ -1322,12 +1367,13 @@ Matrix Runtime::Linear(const Matrix& x, const std::string& name) {
 Matrix Runtime::GatedLinear(const Matrix& x, const std::string& gate,
                             const std::string& up) {
   const auto g = Weight(gate + ".weight"), u = Weight(up + ".weight");
-  if (!g.packed || !u.packed || g.int8 != u.int8 || g.rows != u.rows ||
+  if (!g.packed || !u.packed || g.int8 != u.int8 || g.convrot != u.convrot ||
+      g.rows != u.rows ||
       g.cols != u.cols || x.cols != g.cols)
     throw std::logic_error("Krea 2 gated projection contract mismatch");
   auto out = New(x.rows, g.rows);
   if (g.int8) {
-    const auto qx = PackedInt8Input(x);
+    const auto qx = PackedInt8Input(x, g.convrot);
     if (!DenseSwiGluInt8(reinterpret_cast<const std::int8_t*>(g.data), g.scales,
                          reinterpret_cast<const std::int8_t*>(u.data), u.scales,
                          reinterpret_cast<const std::int8_t*>(qx.data),
