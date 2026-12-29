@@ -58,7 +58,8 @@ int main(int argc, char** argv) {
       transformer_override = argv[++i];
   }
 
-  if (!std::filesystem::exists(model_root / "model_index.json")) {
+  if (!std::filesystem::exists(model_root / "model_index.json") &&
+      !std::filesystem::exists(model_root / "krea2_comfyui.json")) {
     std::cout << "Skipping krea2_parity_test: model not found at " << model_root
               << "\n";
     return 77;

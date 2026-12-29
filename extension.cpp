@@ -12,7 +12,10 @@ namespace gufo::models::krea2 {
 
 bool ProbeKrea2(std::string_view model_root) {
   try {
-    const auto path = std::filesystem::path(model_root) / "model_index.json";
+    const auto root = std::filesystem::path(model_root);
+    if (std::filesystem::is_regular_file(root / "krea2_comfyui.json"))
+      return true;
+    const auto path = root / "model_index.json";
     if (!std::filesystem::exists(path)) {
       return false;
     }
@@ -26,6 +29,8 @@ bool ProbeKrea2(std::string_view model_root) {
 bool ResolveKrea2Artifacts(std::string_view model_root, std::string* error) {
   try {
     const auto root = std::filesystem::path(model_root);
+    if (std::filesystem::is_regular_file(root / "krea2_comfyui.json"))
+      return true;
     const auto index = ReadJson(root / "model_index.json");
     if (index.member_str("_class_name") != "Krea2Pipeline") {
       if (error != nullptr) {

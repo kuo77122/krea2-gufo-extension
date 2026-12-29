@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <array>
+#include <charconv>
 #include <cstdint>
 #include <fstream>
 #include <gufo/ext/json.hpp>
@@ -68,11 +69,18 @@ std::string ReadFile(const std::filesystem::path& path) {
 
 }  // namespace
 
-Tokenizer::Tokenizer(const std::filesystem::path& root) {
+Tokenizer::Tokenizer(const std::filesystem::path& root,
+                     const std::filesystem::path& comfy_tokenizer) {
   auto path = root / "tokenizer/tokenizer.json";
   if (!std::filesystem::exists(path))
     path = root / "processor/tokenizer.json";
-  const auto parsed = json::parse(ReadFile(path));
+  if (!comfy_tokenizer.empty())
+    path = std::filesystem::is_directory(comfy_tokenizer)
+               ? comfy_tokenizer / "tokenizer.json" : comfy_tokenizer;
+  const bool split_files = !comfy_tokenizer.empty() &&
+                           std::filesystem::is_directory(comfy_tokenizer) &&
+                           !std::filesystem::exists(path);
+  const auto parsed = split_files ? json::Value{} : json::parse(ReadFile(path));
 
   // Extract pre-tokenizer regex pattern.
   if (const auto* pre = parsed.find("pre_tokenizer")) {
@@ -93,10 +101,12 @@ Tokenizer::Tokenizer(const std::filesystem::path& root) {
   }
 
   // Vocabulary.
+  const auto split_vocab = split_files
+                               ? json::parse(ReadFile(comfy_tokenizer / "vocab.json"))
+                               : json::Value{};
   const auto* model = parsed.find("model");
-  if (!model || !model->is_object())
-    throw std::runtime_error("missing model section in tokenizer.json");
-  const auto* vocab = model->find("vocab");
+  const auto* vocab = split_files ? &split_vocab
+                                 : (model ? model->find("vocab") : nullptr);
   if (!vocab || !vocab->is_object())
     throw std::runtime_error("missing vocab in tokenizer.json");
   vocab_.reserve(vocab->members().size() + 64);
@@ -117,12 +127,44 @@ Tokenizer::Tokenizer(const std::filesystem::path& root) {
       specials_.emplace_back(content, id);
     }
   }
+  if (split_files) {
+    const auto config =
+        json::parse(ReadFile(comfy_tokenizer / "tokenizer_config.json"));
+    const auto* decoder = config.find("added_tokens_decoder");
+    if (!decoder || !decoder->is_object())
+      throw std::runtime_error("missing added_tokens_decoder in tokenizer_config.json");
+    for (const auto& [key, token] : decoder->members()) {
+      std::uint32_t id{};
+      const auto* end = key.data() + key.size();
+      const auto result = std::from_chars(key.data(), end, id);
+      auto content = token.member_str("content");
+      if (result.ec != std::errc{} || result.ptr != end || content.empty())
+        throw std::runtime_error("invalid added token in tokenizer_config.json");
+      vocab_[content] = id;
+      specials_.emplace_back(std::move(content), id);
+    }
+  }
   std::sort(specials_.begin(), specials_.end(),
             [](const auto& a, const auto& b) {
               return a.first.size() > b.first.size();
             });
 
   // BPE merges (supports both ["a", "b"] arrays and "a b" strings).
+  if (split_files) {
+    const auto contents = ReadFile(comfy_tokenizer / "merges.txt");
+    std::string_view lines = contents;
+    std::uint32_t rank = 0;
+    while (!lines.empty()) {
+      const auto end = lines.find('\n');
+      auto line = lines.substr(0, end);
+      if (line.ends_with('\r'))
+        line.remove_suffix(1);
+      if (!line.empty() && !line.starts_with("#version:"))
+        merge_rank_.emplace(line, rank++);
+      lines.remove_prefix(end == lines.npos ? lines.size() : end + 1);
+    }
+    return;
+  }
   const auto* merges = model->find("merges");
   if (!merges || !merges->is_array())
     throw std::runtime_error("missing merges in tokenizer.json");

@@ -92,6 +92,24 @@ gufo serve image \
 
 Compatible out of the box with [gufo-image-studio](https://github.com/accemlcc/gufo-image-studio) (`/v1/images/generations`, `/sdapi/v1/loras`, `/health`).
 
+### Use ComfyUI safetensors without converting them
+
+Create `krea2_comfyui.json` in a separate model directory. Point it at your existing files with absolute paths or paths relative to that directory:
+
+```json
+{
+  "model": "krea-2-turbo",
+  "transformer": "/models/Krea-2-Turbo/transformer/krea2_turbo_finalcut_V_int8_convrot.safetensors",
+  "text_encoder": "/models/Krea-2-Turbo/text_encoder/qwen3vl_4b_fp8_scaled.safetensors",
+  "vae": "/models/Krea-2-Turbo/vae/qwen_image_vae.safetensors",
+  "tokenizer": "/path/to/ComfyUI/comfy/text_encoders/qwen25_tokenizer"
+}
+```
+
+Run `gufo serve image -m /path/to/model-directory -i 127.0.0.1 -p 8094`. Use the Qwen3-VL tokenizer from your ComfyUI checkout, or the matching `tokenizer.json`. The model field selects Turbo or Raw defaults; set it to match the checkpoint.
+
+Gufo detects ConvRot INT8 from the DiT tensors. Omit `--krea2-quant int8`, which quantizes a floating-point DiT. Qwen FP8 weights load as BF16 for execution. Standard low-rank LoRAs can stack per image without changing the INT8 base. Gufo rejects DoRA and dense-diff patches targeting INT8 weights; the Diffusers path still supports them.
+
 ## License
 
 MIT (see [LICENSE](LICENSE) and [LICENSES/gufo.txt](LICENSES/gufo.txt)).

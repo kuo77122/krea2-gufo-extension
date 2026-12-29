@@ -13,7 +13,8 @@ namespace gufo::models::krea2 {
 /// Standalone Qwen2 byte-level BPE tokenizer loaded from tokenizer/tokenizer.json.
 class Tokenizer {
 public:
-  explicit Tokenizer(const std::filesystem::path& root);
+  explicit Tokenizer(const std::filesystem::path& root,
+                     const std::filesystem::path& comfy_tokenizer = {});
   std::vector<std::uint32_t> Encode(std::string_view input) const;
 
 private:

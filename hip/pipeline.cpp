@@ -567,7 +567,7 @@ struct Model::Impl {
 
   Impl(const std::filesystem::path& root, ModelOptions options)
       : weights(root, options.transformer_override),
-        tokenizer(root),
+        tokenizer(root, weights.ComfyTokenizer()),
         runtime(weights, options.quant) {}
 
   double SelectLoras(const std::vector<Lora>& requested,

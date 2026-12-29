@@ -68,6 +68,10 @@
         "hip"
       ]
     },
+    "krea2_convrot_test": {
+      "requires": ["testing", "hip"],
+      "role": "test"
+    },
     "krea2_parity_test": {
       "requires": [
         "testing",

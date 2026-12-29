@@ -154,6 +154,64 @@ std::string RemapComfyDitName(std::string_view raw) {
   return std::string(name);
 }
 
+// Wan VAE's sequential modules correspond to the existing single-frame VAE
+// operations. With no past frame only the last causal kernel slice contributes.
+std::string RemapWanVaeName(std::string name) {
+  if (name.starts_with("conv1."))
+    return "quant_conv." + name.substr(6);
+  if (name.starts_with("conv2."))
+    return "post_quant_conv." + name.substr(6);
+  for (const std::string_view side : {"encoder", "decoder"}) {
+    const std::string p = std::string(side) + ".";
+    for (const auto& [comfy, native] :
+         {std::pair{"conv1.", "conv_in."}, {"head.0.", "norm_out."},
+          {"head.2.", "conv_out."}, {"middle.0.", "mid_block.resnets.0."},
+          {"middle.1.", "mid_block.attentions.0."},
+          {"middle.2.", "mid_block.resnets.1."}})
+      if (name.starts_with(p + comfy)) {
+        name = p + native + name.substr(p.size() + std::strlen(comfy));
+        break;
+      }
+  }
+  if (name.starts_with("encoder.downsamples."))
+    name.replace(0, std::strlen("encoder.downsamples."), "encoder.down_blocks.");
+  if (name.starts_with("decoder.upsamples.")) {
+    constexpr auto start = std::string_view("decoder.upsamples.").size();
+    const auto end = name.find('.', start);
+    if (end == std::string::npos)
+      throw std::runtime_error("invalid Wan VAE tensor: " + name);
+    const int n = std::stoi(name.substr(start, end - start));
+    const std::string block = "decoder.up_blocks." + std::to_string(n / 4);
+    name = block + (n % 4 == 3 ? ".upsamplers.0" :
+                    ".resnets." + std::to_string(n % 4)) + name.substr(end);
+  }
+  for (const auto& [comfy, native] :
+       {std::pair{".residual.0.", ".norm1."},
+        {".residual.2.", ".conv1."}, {".residual.3.", ".norm2."},
+        {".residual.6.", ".conv2."}, {".shortcut.", ".conv_shortcut."}})
+    if (const auto pos = name.find(comfy); pos != std::string::npos) {
+      name.replace(pos, std::strlen(comfy), native);
+      break;
+    }
+  return name;
+}
+
+json::Value Wan21LatentConfig() {
+  // ComfyUI b0b74356, comfy/latent_formats.py, Wan21.
+  json::Value out = json::Value::object();
+  out["latents_mean"] = json::Value::array();
+  out["latents_std"] = json::Value::array();
+  for (auto v : {-0.7571, -0.7089, -0.9113, 0.1075, -0.1745, 0.9653, -0.1517,
+                 1.5508, 0.4134, -0.0715, 0.5517, -0.3632, -0.1922,
+                 -0.9497, 0.2503, -0.2921})
+    out["latents_mean"].push_back(v);
+  for (auto v : {2.8184, 1.4541, 2.3275, 2.6558, 1.2196, 1.7708, 2.6052,
+                 2.0743, 3.2687, 2.1526, 2.8652, 1.5579, 1.6382,
+                 1.1253, 2.8251, 1.9160})
+    out["latents_std"].push_back(v);
+  return out;
+}
+
 }  // namespace
 
 json::Value ReadJson(const std::filesystem::path& path) {
@@ -170,6 +228,39 @@ json::Value ReadJson(const std::filesystem::path& path) {
 
 Weights::Weights(const std::filesystem::path& root,
                  const std::filesystem::path& transformer_override) {
+  if (std::filesystem::exists(root / "krea2_comfyui.json")) {
+    if (!transformer_override.empty())
+      throw std::invalid_argument(
+          "--krea2-transformer cannot override krea2_comfyui.json");
+    const auto index = ReadJson(root / "krea2_comfyui.json");
+    const auto model = index.member_str("model");
+    if (model != "krea-2-turbo" && model != "krea-2-raw")
+      throw std::runtime_error("krea2_comfyui.json requires model krea-2-turbo or krea-2-raw");
+    const auto file = [&](const char* key) {
+      const auto value = index.member_str(key);
+      if (value.empty())
+        throw std::runtime_error(std::string("krea2_comfyui.json requires ") + key);
+      return root / value;
+    };
+    comfy_tokenizer_ = file("tokenizer");
+    text_encoder_prefix_ = "text_encoder.model.";
+    text_select_layers_ = {2, 5, 8, 11, 14, 17, 20, 23, 26, 29, 32, 35};
+    vae_config_ = Wan21LatentConfig();
+    sampling_.is_distilled = model == "krea-2-turbo";
+
+    Load(file("transformer"), "transformer.", false, false, true);
+    Load(file("text_encoder"), "text_encoder.", true, false, false, true);
+    Load(file("vae"), "vae.", false, true, false, true);
+    for (const std::string_view name :
+         {"transformer.img_in.weight", "transformer.final_layer.linear.weight",
+          "transformer.text_fusion.projector.weight",
+          "transformer.transformer_blocks.27.attn.to_q.weight",
+          "text_encoder.model.embed_tokens.weight",
+          "text_encoder.model.layers.34.mlp.down_proj.weight",
+          "vae.encoder.conv_in.weight", "vae.decoder.conv_out.weight"})
+      (void)Get(name);
+    return;
+  }
   const auto index = ReadJson(root / "model_index.json");
   if (index.member_str("_class_name") != "Krea2Pipeline")
     throw std::runtime_error("expected a Krea2Pipeline Diffusers directory");
@@ -320,7 +411,8 @@ Weights::Weights(const std::filesystem::path& root,
 }
 
 void Weights::Load(const std::filesystem::path& path, const std::string& prefix,
-                   bool skip_visual, bool is_vae, bool remap_comfy_dit) {
+                   bool skip_visual, bool is_vae, bool remap_comfy_dit,
+                   bool comfy_components) {
   std::string open_error;
   auto mapped = std::make_shared<platform::ReadOnlyMappedFile>(
       platform::ReadOnlyMappedFile::Open(path, &open_error));
@@ -381,8 +473,9 @@ void Weights::Load(const std::filesystem::path& path, const std::string& prefix,
         throw std::runtime_error("missing Krea 2 ConvRot INT8 weight for " + layer);
     }
   for (const auto& entry : header.tensors) {
-    const std::string name =
-        remap_comfy_dit ? RemapComfyDitName(entry.name) : entry.name;
+    const std::string name = remap_comfy_dit ? RemapComfyDitName(entry.name)
+                           : is_vae && comfy_components ? RemapWanVaeName(entry.name)
+                           : entry.name;
     if (skip_visual &&
         (name.starts_with("visual.") || name.starts_with("model.visual."))) {
       continue;
@@ -391,7 +484,10 @@ void Weights::Load(const std::filesystem::path& path, const std::string& prefix,
     if (is_vae && name.find(".time_conv.") != std::string::npos) {
       continue;
     }
-    if (remap_comfy_dit &&
+    const bool comfy_text = comfy_components && skip_visual;
+    if (comfy_text && !name.starts_with("model."))
+      continue;
+    if ((remap_comfy_dit || comfy_text) &&
         (entry.name.ends_with(".comfy_quant") ||
          entry.name.ends_with(".weight_scale"))) {
       const std::string_view suffix = entry.name.ends_with(".comfy_quant")
@@ -399,14 +495,16 @@ void Weights::Load(const std::filesystem::path& path, const std::string& prefix,
       const auto* base =
           lookup(entry.name.substr(0, entry.name.size() - suffix.size()) +
                  ".weight");
-      if (!base || base->dtype != Dtype::kI8)
+      if (!base || base->dtype != (comfy_text ? Dtype::kF8E4M3 : Dtype::kI8))
         throw std::runtime_error("unexpected Krea 2 quantization tensor " +
                                  entry.name);
       continue;
     }
     const bool convrot = remap_comfy_dit && entry.dtype == Dtype::kI8 &&
                          entry.name.ends_with(".weight");
-    if (!convrot && entry.dtype != Dtype::kBF16 && entry.dtype != Dtype::kF32)
+    const bool fp8 = comfy_text && entry.dtype == Dtype::kF8E4M3 &&
+                     entry.name.ends_with(".weight");
+    if (!convrot && !fp8 && entry.dtype != Dtype::kBF16 && entry.dtype != Dtype::kF32)
       throw std::runtime_error("unsupported Krea 2 weight dtype " +
                                std::string(safetensors::Name(entry.dtype)) +
                                " for " + entry.name);
@@ -436,6 +534,28 @@ void Weights::Load(const std::filesystem::path& path, const std::string& prefix,
         throw std::runtime_error(entry.name + ": " + error.what());
       }
       weight.convrot_scales = payload + scales->begin;
+    }
+    if (fp8) {
+      const auto layer = entry.name.substr(0, entry.name.size() - 7);
+      const auto* marker = lookup(layer + ".comfy_quant");
+      const auto* scales = lookup(layer + ".weight_scale");
+      if (entry.shape.size() != 2 || !scales || scales->dtype != Dtype::kF32 ||
+          !scales->shape.empty() || !marker || marker->dtype != Dtype::kU8 ||
+          marker->shape.size() != 1 || marker->begin == marker->end)
+        throw std::runtime_error("invalid scaled Qwen FP8 tensor " + entry.name);
+      try {
+        if (json::parse(std::string_view(payload + marker->begin,
+                                        marker->end - marker->begin))
+                .member_str("format") != "float8_e4m3fn")
+          throw std::runtime_error("expected float8_e4m3fn");
+      } catch (const std::exception& error) {
+        throw std::runtime_error(entry.name + ": " + error.what());
+      }
+      float scale;
+      std::memcpy(&scale, payload + scales->begin, sizeof(scale));
+      if (!std::isfinite(scale) || scale <= 0)
+        throw std::runtime_error("invalid FP8 weight scale for " + entry.name);
+      weight.fp8_scale = payload + scales->begin;
     }
     for (const auto dim : entry.shape)
       weight.shape.push_back(static_cast<int>(dim));

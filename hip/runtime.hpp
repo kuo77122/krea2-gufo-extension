@@ -213,6 +213,12 @@ private:
   std::map<std::string, Matrix, std::less<>> device_weights_;
   std::map<std::string, Matrix, std::less<>> float_weights_;
   std::map<std::string, std::vector<LoraTerm>, std::less<>> loras_;
+  struct ResidualLora {
+    Matrix down, up;
+    int base_row;
+    float scale;
+  };
+  std::map<std::string, std::vector<ResidualLora>, std::less<>> residual_loras_;
   std::vector<std::string> prefetched_groups_;
   Matrix packed_source_, packed_input_;
   Matrix int8_source_, int8_input_;
@@ -232,6 +238,8 @@ private:
   Matrix Store(std::string_view name, const krea2::Weight& w,
                StagedWeight target);
   void MergeLoras(Matrix& weight, std::span<const LoraTerm> terms);
+  void ApplyResidualLoras(const Matrix& input, Matrix& output,
+                          std::string_view weight_name);
   void Matmul(const Matrix& x, const Matrix& w, Matrix& output,
               const Matrix* bias = nullptr, bool convolution = false);
 };
