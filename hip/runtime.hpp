@@ -51,6 +51,11 @@ bool DenseSwiGluInt8(const std::int8_t* gate, const float* gate_scales,
                      std::uint16_t* output, int rows, int channels, int inner,
                      hipStream_t stream);
 
+void ErSdeUpdate(const std::uint16_t* x, const std::uint16_t* velocity,
+                 const float* noise, float* history, float* derivative,
+                 std::uint16_t* output, std::size_t count, ErSdeStep step,
+                 hipStream_t stream);
+
 bool Convolve3Shape(int channels, int output_channels);
 bool Convolve3(const std::uint16_t* input, const std::uint16_t* weights,
                const std::uint16_t* bias, std::uint16_t* output, int height,

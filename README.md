@@ -110,6 +110,12 @@ Run `gufo serve image -m /path/to/model-directory -i 127.0.0.1 -p 8094`. Use the
 
 Gufo detects ConvRot INT8 from the DiT tensors. Omit `--krea2-quant int8`, which quantizes a floating-point DiT. Qwen FP8 weights load as BF16 for execution. Standard low-rank LoRAs can stack per image without changing the INT8 base. Gufo rejects DoRA and dense-diff patches targeting INT8 weights; the Diffusers path still supports them.
 
+### Beta schedule and ER SDE
+
+Start the server with `--krea2-scheduler beta` for Euler + Beta, or add `--krea2-sampler er_sde` for ER SDE + Beta. Request `steps: 10` and `guidance_scale: 1` at `/v1/images/generations` for Turbo. Omit both flags to keep the existing Euler schedule.
+
+Gufo 0.45.0 doesn't forward HTTP sampler or scheduler fields. Select them at startup, or pass `SamplingOptions` per call to the extension's C++ `Model::Generate`. The development runner accepts `--sampler` and `--scheduler` per invocation.
+
 ## License
 
 MIT (see [LICENSE](LICENSE) and [LICENSES/gufo.txt](LICENSES/gufo.txt)).

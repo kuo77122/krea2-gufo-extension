@@ -13,6 +13,8 @@
 #include <string_view>
 #include <vector>
 
+#include "sampler.hpp"
+
 namespace gufo::models::krea2 {
 
 using Image = ext::ImageBuffer;
@@ -32,6 +34,7 @@ enum class QuantMode : std::uint8_t {
 struct ModelOptions {
   QuantMode quant{QuantMode::kBf16};
   std::filesystem::path transformer_override;
+  SamplingOptions sampling;
 };
 
 Image DecodeImage(std::span<const std::uint8_t> bytes);
@@ -95,7 +98,8 @@ public:
   Result Generate(const Request& request,
                   const CancellationCheck& cancelled = {},
                   const Observer& observer = {},
-                  std::span<const float> external_noise = {});
+                  std::span<const float> external_noise = {},
+                  std::optional<SamplingOptions> sampling_options = {});
 
   std::vector<std::uint32_t> Tokenize(std::string_view text) const;
   const SamplingConfig& sampling() const;

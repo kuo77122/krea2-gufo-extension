@@ -558,6 +558,7 @@ struct Model::Impl {
   Weights weights;
   Tokenizer tokenizer;
   Runtime runtime;
+  SamplingOptions default_sampling;
   std::mutex mutex;
   std::mutex active_mutex;
   std::map<std::string, LoraAdapter, std::less<>> loras;
@@ -568,7 +569,8 @@ struct Model::Impl {
   Impl(const std::filesystem::path& root, ModelOptions options)
       : weights(root, options.transformer_override),
         tokenizer(root, weights.ComfyTokenizer()),
-        runtime(weights, options.quant) {}
+        runtime(weights, options.quant),
+        default_sampling(options.sampling) {}
 
   double SelectLoras(const std::vector<Lora>& requested,
                      const CancellationCheck& cancelled) {
@@ -650,9 +652,11 @@ std::vector<Lora> Model::ActiveLoras() const {
 Result Model::Generate(const Request& request,
                        const CancellationCheck& cancelled,
                        const Observer& observer,
-                       std::span<const float> external_noise) {
+                       std::span<const float> external_noise,
+                       std::optional<SamplingOptions> sampling_options) {
   ValidateRequest(request);
   const int steps = sampling().ResolveSteps(request.steps);
+  const auto selected = sampling_options.value_or(impl_->default_sampling);
   std::unique_lock lock(impl_->mutex);
   if (DeviceLost())
     throw std::runtime_error("Krea 2 GPU context lost; restart the server");
@@ -729,17 +733,35 @@ Result Model::Generate(const Request& request,
     }
     rt.Observe(observer, "noise", latent);
 
-    // 5. Denoising loop (FlowMatchEulerDiscreteScheduler)
+    // Keep the original schedule for mixing the initial latent. ER SDE
+    // offsets sigma=1 only when the solver starts its first model call.
     const auto denoise_start = Clock::now();
-    const auto sigmas =
-        sampling().DenoiseSigmas(steps, request.strength, img_tokens);
-    if (observer.Wants("sigmas"))
-      observer.write("sigmas", sigmas, 1, static_cast<int>(sigmas.size()));
+    auto sigmas = selected.schedule == SigmaSchedule::kBeta
+                      ? StrengthTail(BetaSigmas(steps), request.strength)
+                      : sampling().DenoiseSigmas(steps, request.strength, img_tokens);
     const int run_steps = static_cast<int>(sigmas.size()) - 1;
     if (img2img) {
       latent = rt.NoiseMix(latent, init_latent, sigmas[0]);
       rt.Observe(observer, "init.latent", latent);
     }
+
+    const bool er_sde = selected.sampler == Sampler::kErSde;
+    Matrix history, derivative;
+    std::vector<float> injected_noise;
+    std::optional<std::mt19937_64> step_rng;
+    std::normal_distribution<float> normal(0.0F, 1.0F);
+    if (er_sde) {
+      OffsetErSdeFirstSigma(sigmas);
+      if (run_steps > 1) {
+        history = rt.New(img_tokens, 128);
+        injected_noise.resize(latent_elems);
+        step_rng.emplace(request.seed ^ 0x9e3779b97f4a7c15ULL);
+        if (run_steps > 2)
+          derivative = rt.New(img_tokens, 128);
+      }
+    }
+    if (observer.Wants("sigmas"))
+      observer.write("sigmas", sigmas, 1, static_cast<int>(sigmas.size()));
 
     for (int step = 0; step < run_steps; ++step) {
       auto velocity = DenoiseStep(rt, impl_->weights, ctx, latent, sigmas[step],
@@ -750,7 +772,25 @@ Result Model::Generate(const Request& request,
                         step, cancelled, negative_observer);
         velocity = rt.Guidance(velocity, neg_vel, guidance);
       }
-      latent = rt.Euler(latent, velocity, sigmas[step + 1] - sigmas[step]);
+      if (er_sde) {
+        const auto coeff = ErSdeCoefficients(sigmas, step);
+        Matrix noise;
+        if (coeff.noise > 0) {
+          for (float& v : injected_noise)
+            v = normal(*step_rng);
+          noise = rt.UploadFloat(injected_noise, img_tokens, 64);
+        }
+        auto next = rt.New(img_tokens, 64);
+        hip::ErSdeUpdate(
+            latent.data, velocity.data, reinterpret_cast<const float*>(noise.data),
+            reinterpret_cast<float*>(history.data),
+            reinterpret_cast<float*>(derivative.data), next.data, latent_elems,
+            coeff, rt.stream());
+        hip::Check(hipGetLastError());
+        latent = std::move(next);
+      } else {
+        latent = rt.Euler(latent, velocity, sigmas[step + 1] - sigmas[step]);
+      }
       rt.Observe(observer, "latent." + std::to_string(step), latent);
     }
     rt.Synchronize();

@@ -66,6 +66,13 @@ ModelOptions ParseOptions(const ext::ParsedOptions& options) {
       result.transformer_override = *p;
     }
   }
+  const auto value = [&](const char* key, std::string_view fallback) {
+    const auto it = options.find(key);
+    return it == options.end() ? fallback :
+           std::string_view(std::get<std::string>(it->second));
+  };
+  result.sampling = ParseSamplingOptions(value("--krea2-sampler", "euler"),
+                                         value("--krea2-scheduler", "default"));
   return result;
 }
 

@@ -57,6 +57,20 @@
         "krea2"
       ],
       "help": "Optional single-file or directory DiT safetensors override (Diffusers or ComfyUI format)"
+    },
+    {
+      "name": "--krea2-sampler",
+      "type": "string",
+      "commands": ["serve image"],
+      "providers": ["krea2"],
+      "help": "Krea 2 denoising method: euler (default) or er_sde"
+    },
+    {
+      "name": "--krea2-scheduler",
+      "type": "string",
+      "commands": ["serve image"],
+      "providers": ["krea2"],
+      "help": "Krea 2 sigma schedule: default (existing flow schedule) or beta"
     }
   ],
   "targets": {
@@ -69,6 +83,10 @@
       ]
     },
     "krea2_convrot_test": {
+      "requires": ["testing", "hip"],
+      "role": "test"
+    },
+    "krea2_sampler_test": {
       "requires": ["testing", "hip"],
       "role": "test"
     },

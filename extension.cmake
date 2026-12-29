@@ -4,6 +4,7 @@ gufo_extension_target(
   NAME gufo_krea2
   SOURCES
     image.cpp
+    sampler.cpp
     weights.cpp
     tokenizer.cpp
     lora.cpp
@@ -46,6 +47,7 @@ if(TARGET gufo_krea2_hip)
       hip/attention.hip
       hip/dense.hip
       hip/dense_int8.hip
+      hip/er_sde.hip
       hip/convolution.hip
       hip/pipeline.cpp
       hip/blas.cpp
@@ -97,4 +99,16 @@ if(TARGET krea2_convrot_test)
   set_tests_properties(krea2.convrot PROPERTIES
     LABELS "krea2;hip;gpu" SKIP_RETURN_CODE 77)
   add_dependencies(krea2_tests krea2_convrot_test)
+endif()
+
+gufo_extension_target(
+  NAME krea2_sampler_test
+  SOURCES tests/krea2_sampler_test.cpp
+  LINK_LIBRARIES gufo_krea2_hip hip::host
+)
+if(TARGET krea2_sampler_test)
+  add_test(NAME krea2.sampler COMMAND krea2_sampler_test)
+  set_tests_properties(krea2.sampler PROPERTIES
+    LABELS "krea2;hip;gpu" SKIP_RETURN_CODE 77)
+  add_dependencies(krea2_tests krea2_sampler_test)
 endif()
