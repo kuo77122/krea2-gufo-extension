@@ -1,0 +1,572 @@
+diff --git a/src/serving/api/image_runner_host.cpp b/src/serving/api/image_runner_host.cpp
+index 35e4607..a12c777 100644
+--- a/src/serving/api/image_runner_host.cpp
++++ b/src/serving/api/image_runner_host.cpp
+@@ -80,11 +80,11 @@ const float* ScaleOf(const std::vector<ext::ImageLora>& loras,
+ 
+ }  // namespace
+ 
+-GufoApiImageRunner ImageHost(const ImageService& service) {
++GufoApiImageRunner ImageHost(ImageService& service) {
+   GufoApiImageRunner host{};
+   host.service = service.service();
+-  // The callbacks take a pointer without const; they only read the service.
+-  host.context = const_cast<ImageService*>(&service);
++  // The API holds the adapter registry write lock during registration.
++  host.context = &service;
+   host.steps_default = service.steps_default();
+   host.image_new = []() noexcept -> GufoApiImage* {
+     return new (std::nothrow) GufoApiImage;
+@@ -219,6 +219,15 @@ GufoApiImageRunner ImageHost(const ImageService& service) {
+       return true;
+     });
+   };
++  host.add_adapter = [](void* context, GufoHttpSliceView name,
++                        GufoHttpSliceView path, GufoHttpBytesSink error,
++                        void* out) noexcept -> std::uint32_t {
++    return Sorted(error, out, [&] {
++      static_cast<ImageService*>(context)->RegisterLora(
++          std::string(Text(name)), std::filesystem::path(Text(path)));
++      return GUFO_API_IMAGE_OK;
++    });
++  };
+   return host;
+ }
+ 
+diff --git a/src/serving/api/model_service_host.hpp b/src/serving/api/model_service_host.hpp
+index 219f768..f4a303c 100644
+--- a/src/serving/api/model_service_host.hpp
++++ b/src/serving/api/model_service_host.hpp
+@@ -60,7 +60,7 @@ std::function<bool()> Cancellation(GufoApiCancel cancel);
+ GufoApiModelRunner EmbeddingHost(const EmbeddingService& service);
+ GufoApiModelRunner RerankHost(const RerankService& service);
+ GufoApiDecisionRunner DecisionHost(const DecisionService& service);
+-GufoApiImageRunner ImageHost(const ImageService& service);
++GufoApiImageRunner ImageHost(ImageService& service);
+ GufoApiMediaRunner MediaHost(MediaService& service);
+ GufoApiVideoRunner VideoHost(VideoJobService& service);
+ /// The models behind /v1/realtime; the service must outlive them.
+diff --git a/src/serving/api/router/include/gufo/api.h b/src/serving/api/router/include/gufo/api.h
+index 58c592b..42329d8 100644
+--- a/src/serving/api/router/include/gufo/api.h
++++ b/src/serving/api/router/include/gufo/api.h
+@@ -334,6 +334,9 @@ typedef struct GufoApiImageRunner {
+   /* The registered adapters in their order. Returns 1, or -1 with `error`. */
+   int (*adapters)(void* context, GufoApiImageAdapterFn adapter,
+                   GufoHttpBytesSink error, void* out);
++  uint32_t (*add_adapter)(void* context, GufoHttpSliceView name,
++                          GufoHttpSliceView path, GufoHttpBytesSink error,
++                          void* out);
+ } GufoApiImageRunner;
+ 
+ typedef enum GufoApiMediaCapability {
+diff --git a/src/serving/api/router/src/ffi.rs b/src/serving/api/router/src/ffi.rs
+index c690ffb..9ba9487 100644
+--- a/src/serving/api/router/src/ffi.rs
++++ b/src/serving/api/router/src/ffi.rs
+@@ -395,6 +395,15 @@ pub struct GufoApiImageRunner {
+             out: *mut c_void,
+         ) -> c_int,
+     >,
++    pub add_adapter: Option<
++        unsafe extern "C" fn(
++            context: *mut c_void,
++            name: GufoHttpSliceView,
++            path: GufoHttpSliceView,
++            error: GufoHttpBytesSink,
++            out: *mut c_void,
++        ) -> u32,
++    >,
+ }
+ 
+ pub const GUFO_API_AUDIO_GENERATION: u32 = 0;
+diff --git a/src/serving/api/router/src/painter.rs b/src/serving/api/router/src/painter.rs
+index f3472bc..94093c5 100644
+--- a/src/serving/api/router/src/painter.rs
++++ b/src/serving/api/router/src/painter.rs
+@@ -13,7 +13,8 @@ use crate::memory::copy;
+ use gufo_http_server::{GufoHttpBytesSink, GufoHttpSliceView};
+ use gufo_image_request::{Api, Failure, ImageLora, ImageOptions, Loras, Outcome, Source};
+ use gufo_image_service::{
+-    Background, Job, Label, Lora, Metrics, Pixels, Raised, Rendered, Request, Service, check,
++    Background, Job, Label, LoadAdapterError, Lora, Metrics, Pixels, Raised, Rendered, Request,
++    Service, check, listings,
+ };
+ use std::cell::{Cell, RefCell};
+ use std::ffi::c_void;
+@@ -373,7 +374,7 @@ impl<'a> Painter<'a> {
+         let names: Vec<&[u8]> = files.iter().map(|adapter| &adapter.name[..]).collect();
+         // sdapi selects adapters by listing path, OpenAI by name.
+         let listings = match api {
+-            Api::Txt2img | Api::Img2img => self.service.listings(),
++            Api::Txt2img | Api::Img2img => listings(&files),
+             Api::Generation | Api::Edit => Vec::new(),
+         };
+         let paths: Vec<&[u8]> = listings.iter().map(|listing| &listing.path[..]).collect();
+@@ -404,6 +405,37 @@ impl<'a> Painter<'a> {
+         }
+     }
+ 
++    pub fn load_adapter(self, dir: &std::path::Path, name: &str) -> Result<(), Fault> {
++        let add = self
++            .runner
++            .add_adapter
++            .ok_or_else(|| Fault::Rejected(404, b"dynamic LoRA loading is disabled".to_vec()))?;
++        self.service
++            .load_adapter(dir, name, |path| {
++                // SAFETY: the runner is live and both views last through the call.
++                call(|error, out| unsafe {
++                    add(
++                        self.runner.context,
++                        view(name.as_bytes()),
++                        view(path.as_os_str().as_encoded_bytes()),
++                        error,
++                        out,
++                    )
++                })
++                .map(|_| ())
++            })
++            .map_err(|error| match error {
++                LoadAdapterError::InvalidName => {
++                    Fault::Invalid(b"LoRA name must be 1-64 of [A-Za-z0-9._-]".to_vec())
++                }
++                LoadAdapterError::Conflict => {
++                    Fault::Rejected(409, b"LoRA already registered".to_vec())
++                }
++                LoadAdapterError::Missing => Fault::Rejected(404, b"LoRA file not found".to_vec()),
++                LoadAdapterError::Provider(fault) => fault,
++            })
++    }
++
+     /// Passes each registered adapter, in order, with its scale among the
+     /// defaults and among those the model has applied.
+     pub fn adapters_in_use(
+diff --git a/src/serving/api/router/src/sdapi.rs b/src/serving/api/router/src/sdapi.rs
+index cc8c19b..906040c 100644
+--- a/src/serving/api/router/src/sdapi.rs
++++ b/src/serving/api/router/src/sdapi.rs
+@@ -6,7 +6,7 @@ use crate::json::{self, Json};
+ use crate::painter::{Asked, Fault, Image, Painter, unknown};
+ use crate::reply::Answer;
+ use gufo_image_request::Api;
+-use gufo_image_service::shortest;
++use gufo_image_service::{listings, shortest};
+ use gufo_json::{Limits, Numbers, Value, ValueError, dump, parse_value};
+ 
+ /// Requested samplers and schedulers have no equivalent and are ignored:
+@@ -255,7 +255,9 @@ fn progress(painter: Painter<'_>) -> Result<Answer, Raised> {
+ }
+ 
+ fn loras(painter: Painter<'_>) -> Result<Answer, Raised> {
+-    let mut listings = painter.service.listings().into_iter();
++    // The metadata callback and the selectors see the same registry state.
++    let files = painter.service.adapters();
++    let mut listings = listings(&files).into_iter();
+     let mut json = Json::default();
+     let mut result = Ok(());
+     json.array(|all| {
+@@ -281,6 +283,34 @@ fn loras(painter: Painter<'_>) -> Result<Answer, Raised> {
+     reply(200, json.into_bytes())
+ }
+ 
++pub(crate) fn load_lora(
++    painter: Painter<'_>,
++    directory: &std::path::Path,
++    body: &[u8],
++) -> Result<Answer, Raised> {
++    if body.len() > 1024 {
++        return error(400, b"expected JSON with a LoRA name");
++    }
++    let value = match parse(body) {
++        Ok(value) => value,
++        Err(message) => return error(400, &message),
++    };
++    let Value::Object(members) = &value else {
++        return error(400, b"expected JSON with a LoRA name");
++    };
++    let Some(Value::String(name)) = members.get("name") else {
++        return error(400, b"expected JSON with a LoRA name");
++    };
++    match painter.load_adapter(directory, name) {
++        Ok(()) => reply(201, json::object(|o| _ = o.key("name").string(name.as_bytes()))),
++        Err(Fault::Rejected(status, message)) => error(status, &message),
++        Err(Fault::Invalid(message)) => error(400, &message),
++        Err(Fault::NoGpuMemory(message)) => error(503, &message),
++        Err(Fault::Failed(message)) => error(500, &message),
++        Err(_) => error(500, b"cannot load LoRA adapter"),
++    }
++}
++
+ pub fn sdapi(host: &Host, call: &Call<'_>) -> Result<Answer, Raised> {
+     let Some(painter) = host.images() else {
+         return Err(Raised(Vec::new()));
+@@ -294,6 +324,14 @@ pub fn sdapi(host: &Host, call: &Call<'_>) -> Result<Answer, Raised> {
+             return generate(host, call, painter, route == "img2img");
+         }
+         "txt2img" | "img2img" => return requires("POST"),
++        "load-lora" if post => {
++            let Some(dir) = std::env::var_os("GUFO_IMAGE_LORA_DIR").filter(|dir| !dir.is_empty())
++            else {
++                return error(404, b"dynamic LoRA loading is disabled");
++            };
++            return load_lora(painter, std::path::Path::new(&dir), call.body);
++        }
++        "load-lora" => return requires("POST"),
+         "options" if get || post => return options(call, painter),
+         "options" => return requires("GET or POST"),
+         "loras"
+diff --git a/src/serving/api/router/src/tests.rs b/src/serving/api/router/src/tests.rs
+index 863a00a..08c635f 100644
+--- a/src/serving/api/router/src/tests.rs
++++ b/src/serving/api/router/src/tests.rs
+@@ -243,6 +243,7 @@ pub fn table(context: *mut c_void) -> GufoApiHost {
+             run: None,
+             lost: None,
+             adapters: None,
++            add_adapter: None,
+         },
+         log_enabled: Some(log_enabled),
+         log: Some(log),
+@@ -1036,6 +1037,81 @@ fn a_lost_device_comes_before_the_cancellation_of_an_image_request() {
+     }
+ }
+ 
++#[test]
++fn newly_loaded_lora_is_selectable_without_restarting_the_image_service() {
++    extern "C" fn add_adapter(
++        _: *mut c_void,
++        _: GufoHttpSliceView,
++        _: GufoHttpSliceView,
++        _: GufoHttpBytesSink,
++        _: *mut c_void,
++    ) -> u32 {
++        GUFO_API_IMAGE_OK
++    }
++
++    let directory = std::env::temp_dir().join(format!("gufo-api-loras-{}", std::process::id()));
++    std::fs::create_dir(&directory).unwrap();
++    let service: GufoImageService = gufo_image_service::Service::new(
++        ServedNames::new([b"m".to_vec()]),
++        gufo_image_service::Adapters::default(),
++        &NoAdapters,
++    )
++    .unwrap()
++    .into();
++    let mut table = table(std::ptr::null_mut());
++    table.log = Some(log_image);
++    table.images = GufoApiImageRunner {
++        service: &raw const service,
++        image_new: Some(new_image),
++        image_free: Some(free_image),
++        set: Some(set_image),
++        validate: Some(validate_image),
++        run: Some(run_image),
++        add_adapter: Some(add_adapter),
++        ..table.images
++    };
++    // SAFETY: callbacks are static and the service outlives the host.
++    #[allow(unsafe_code)]
++    let host = unsafe { Host::new(&table) }.unwrap();
++    let headers =
++        HeaderMap::from_iter([(CONTENT_TYPE, HeaderValue::from_static("application/json"))]);
++    let generate = |body| {
++        let call = Call {
++            id: "",
++            client: "",
++            method: "POST",
++            path: "/sdapi/v1/txt2img",
++            query: "",
++            headers: &headers,
++            body,
++            cancel: GufoApiCancel {
++                cancelled: None,
++                context: std::ptr::null(),
++                retain: None,
++                release: None,
++            },
++        };
++        let answer = answer_call(&host, &call).unwrap().unwrap();
++        (answer.status, String::from_utf8(answer.body).unwrap())
++    };
++    let request = br#"{"prompt":"a cabin","width":256,"height":256,"lora":[{"path":"late.safetensors","multiplier":0.5}]}"#;
++    let register = || {
++        crate::sdapi::load_lora(host.images().unwrap(), &directory, br#"{"name":"late"}"#).unwrap()
++    };
++    assert_eq!(generate(request).0, 400);
++    assert_eq!(register().status, 404);
++    std::fs::write(directory.join("late.safetensors"), b"adapter fixture").unwrap();
++    assert_eq!(register().status, 201);
++    let (status, body) = generate(request);
++    assert_eq!(status, 200);
++    assert!(body.contains(r#"\"name\":\"late\",\"multiplier\":0.5"#));
++    let (status, body) = generate(br#"{"prompt":"a cabin","width":256,"height":256,"lora":[]}"#);
++    assert_eq!(status, 200);
++    assert!(body.contains(r#"\"loras\":[]"#));
++    assert_eq!(register().status, 409);
++    std::fs::remove_dir_all(directory).unwrap();
++}
++
+ #[test]
+ fn a_refused_allocation_raises_in_the_image_routes() {
+     let service: GufoImageService = gufo_image_service::Service::new(
+diff --git a/src/serving/vision/image_service/cpp/image_service.cpp b/src/serving/vision/image_service/cpp/image_service.cpp
+index 0495d8d..45b312c 100644
+--- a/src/serving/vision/image_service/cpp/image_service.cpp
++++ b/src/serving/vision/image_service/cpp/image_service.cpp
+@@ -171,6 +171,21 @@ bool ImageService::serves_model(std::string_view name) const {
+   return gufo_image_service_serves(service_.get(), ServeBytes(name));
+ }
+ 
++void ImageService::RegisterLora(std::string name, std::filesystem::path path) {
++  const auto file = path.string();
++  loras_.files.reserve(loras_.files.size() + 1);
++  auto [info, inserted] = lora_info_.try_emplace(name);
++  if (!inserted)
++    throw std::invalid_argument("duplicate LoRA adapter " + name);
++  try {
++    info->second = model_->AddLora(name, file);
++  } catch (...) {
++    lora_info_.erase(info);
++    throw;
++  }
++  loras_.files.emplace_back(std::move(name), std::move(path));
++}
++
+ const ext::ImageLoraInfo& ImageService::lora_info(std::string_view name) const {
+   return lora_info_.find(name)->second;
+ }
+diff --git a/src/serving/vision/image_service/cpp/image_service.hpp b/src/serving/vision/image_service/cpp/image_service.hpp
+index 123bf86..2344ded 100644
+--- a/src/serving/vision/image_service/cpp/image_service.hpp
++++ b/src/serving/vision/image_service/cpp/image_service.hpp
+@@ -96,7 +96,10 @@ public:
+   ext::ImageCapabilities capabilities() const {
+     return capabilities_.value_or(ext::ImageCapabilities{true, true});
+   }
++  // The API's adapter registry lock covers calls to these accessors and
++  // RegisterLora while the service is running.
+   const ImageLoraOptions& loras() const { return loras_; }
++  void RegisterLora(std::string name, std::filesystem::path path);
+   /// Steps for requests that omit them; zero keeps the checkpoint default.
+   int steps_default() const { return steps_default_; }
+   /// The adapter must be registered. Empty for a CallbackImageRunner (no
+diff --git a/src/serving/vision/image_service/src/adapters.rs b/src/serving/vision/image_service/src/adapters.rs
+index d21f927..74a6364 100644
+--- a/src/serving/vision/image_service/src/adapters.rs
++++ b/src/serving/vision/image_service/src/adapters.rs
+@@ -1,4 +1,4 @@
+-//! The adapters a server registers at startup.
++//! The adapters a server registers.
+ 
+ use crate::request::{Lora, check_loras};
+ use crate::{Failure, invalid};
+@@ -20,12 +20,16 @@ pub struct Adapters<'a> {
+     pub defaults: Vec<Lora<'a>>,
+ }
+ 
++pub(crate) fn valid_name(name: &[u8]) -> bool {
++    (1..=64).contains(&name.len())
++        && name.iter().all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(byte))
++}
++
+ impl Adapters<'_> {
+     /// Checks names and defaults; reads no file.
+     pub fn check(&self) -> Result<(), Failure> {
+-        let allowed = |byte: &u8| byte.is_ascii_alphanumeric() || b"._-".contains(byte);
+         for (index, Adapter { name, .. }) in self.files.iter().enumerate() {
+-            if !(1..=64).contains(&name.len()) || !name.iter().all(allowed) {
++            if !valid_name(name) {
+                 return invalid(
+                     [b"LoRA name '", &name[..], b"' must be 1-64 of [A-Za-z0-9._-]"].concat(),
+                 );
+diff --git a/src/serving/vision/image_service/src/lib.rs b/src/serving/vision/image_service/src/lib.rs
+index 3b579c8..977e80b 100644
+--- a/src/serving/vision/image_service/src/lib.rs
++++ b/src/serving/vision/image_service/src/lib.rs
+@@ -19,14 +19,14 @@ mod pixels;
+ mod request;
+ mod service;
+ 
+-pub use adapters::{Adapter, Adapters, Listing};
++pub use adapters::{Adapter, Adapters, Listing, listings};
+ pub use ffi::GufoImageService;
+ pub use generate::{Job, Label, Metrics, Raised, Rendered};
+ pub use launch::{LaunchConfig, SelectFailure, launch};
+ pub use numbers::shortest;
+ pub use pixels::{Pixels, encode_png, write_mask};
+ pub use request::{Background, Lora, Request, check};
+-pub use service::{AdapterInfo, Capabilities, Model, Service};
++pub use service::{AdapterInfo, Capabilities, LoadAdapterError, Model, Service};
+ 
+ /// Why a call has no result.
+ #[derive(Debug, Clone, PartialEq, Eq)]
+diff --git a/src/serving/vision/image_service/src/service.rs b/src/serving/vision/image_service/src/service.rs
+index 0660aff..4560279 100644
+--- a/src/serving/vision/image_service/src/service.rs
++++ b/src/serving/vision/image_service/src/service.rs
+@@ -1,11 +1,13 @@
+ //! What a server is: its names, its model's capabilities and its adapters.
+ 
+-use crate::adapters::{Adapter, Adapters, Listing, listings};
++use crate::adapters::{Adapter, Adapters, valid_name};
+ use crate::gate::Gate;
+ use crate::generate::Raised;
+ use crate::request::{Background, Request};
+ use crate::{Failure, invalid};
+ use gufo_serve_host::ServedNames;
++use std::path::Path;
++use std::sync::{RwLock, RwLockReadGuard};
+ 
+ /// `ext::ImageCapabilities`.
+ #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+@@ -46,11 +48,19 @@ pub trait Model {
+     fn log(&self, line: &[u8]);
+ }
+ 
++#[derive(Debug, Eq, PartialEq)]
++pub enum LoadAdapterError<E> {
++    InvalidName,
++    Conflict,
++    Missing,
++    Provider(E),
++}
++
+ /// Requests run on their callers' threads and may overlap.
+ pub struct Service {
+     names: ServedNames,
+     capabilities: Option<Capabilities>,
+-    adapters: Vec<Adapter>,
++    adapters: RwLock<Vec<Adapter>>,
+     /// Names and scales a request without adapters gets, in order.
+     defaults: Vec<(Vec<u8>, f32)>,
+     pub(crate) gate: Gate,
+@@ -89,7 +99,7 @@ impl Service {
+             names,
+             capabilities,
+             defaults: defaults.collect(),
+-            adapters: adapters.files,
++            adapters: RwLock::new(adapters.files),
+             gate: Gate::default(),
+         })
+     }
+@@ -108,20 +118,52 @@ impl Service {
+         self.gate.pending()
+     }
+ 
+-    pub fn adapters(&self) -> &[Adapter] {
+-        &self.adapters
++    pub fn adapters(&self) -> RwLockReadGuard<'_, Vec<Adapter>> {
++        self.adapters.read().expect("image adapter registry poisoned")
+     }
+ 
+     pub fn default_adapters(&self) -> &[(Vec<u8>, f32)] {
+         &self.defaults
+     }
+ 
+-    pub fn listings(&self) -> Vec<Listing> {
+-        listings(&self.adapters)
++    pub(crate) fn has_adapters(&self) -> bool {
++        !self.adapters().is_empty()
+     }
+ 
+-    pub(crate) fn has_adapters(&self) -> bool {
+-        !self.adapters.is_empty()
++    /// Append only: the indices handed to an in-flight decoder stay valid.
++    /// The provider must register successfully before readers see the entry.
++    pub fn load_adapter<E>(
++        &self,
++        directory: &Path,
++        name: &str,
++        load: impl FnOnce(&Path) -> Result<(), E>,
++    ) -> Result<(), LoadAdapterError<E>> {
++        use LoadAdapterError::{Conflict, InvalidName, Missing, Provider};
++        if !valid_name(name.as_bytes()) {
++            return Err(InvalidName);
++        }
++        let file = format!("{name}.safetensors");
++        let mut adapters = self.adapters.write().expect("image adapter registry poisoned");
++        if adapters.iter().any(|adapter| adapter.name == name.as_bytes()) {
++            return Err(Conflict);
++        }
++        let path = directory.canonicalize().map_err(|_| Missing)?.join(&file);
++        if !path.symlink_metadata().is_ok_and(|metadata| metadata.is_file()) {
++            return Err(Missing);
++        }
++        let entry = Adapter {
++            name: name.as_bytes().to_vec(),
++            file: file.into_bytes(),
++            path: path.as_os_str().as_encoded_bytes().to_vec(),
++        };
++        // Do not change an existing A1111 selector to NAME/file on append.
++        if adapters.iter().any(|adapter| adapter.file == entry.file) {
++            return Err(Conflict);
++        }
++        adapters.reserve(1);
++        load(&path).map_err(Provider)?;
++        adapters.push(entry);
++        Ok(())
+     }
+ 
+     /// Whether the model can do what `request` asks. The runner's own check
+diff --git a/src/serving/vision/image_service/src/tests.rs b/src/serving/vision/image_service/src/tests.rs
+index cb986d9..5e7c298 100644
+--- a/src/serving/vision/image_service/src/tests.rs
++++ b/src/serving/vision/image_service/src/tests.rs
+@@ -401,6 +401,57 @@ fn adapters_are_checked_registered_and_listed() {
+     }
+ }
+ 
++#[test]
++fn dynamically_loaded_adapters_keep_existing_selectors_and_publish_only_on_success() {
++    use crate::LoadAdapterError::{Conflict, InvalidName, Missing, Provider};
++
++    let root = std::env::temp_dir().join(format!("gufo-image-loras-{}", std::process::id()));
++    std::fs::create_dir(&root).unwrap();
++    let file = root.join("new.safetensors");
++    std::fs::write(&file, b"test adapter").unwrap();
++    std::fs::write(root.join("shared.safetensors"), b"another adapter").unwrap();
++    let adapters = Adapters {
++        files: vec![adapter("static", "/model/shared.safetensors")],
++        defaults: vec![Lora { name: b"static", scale: 0.5 }],
++    };
++    let service = Service::new(names(), adapters, &model(Some(EVERYTHING))).unwrap();
++    let not_opened = |_: &std::path::Path| -> Result<(), ()> {
++        panic!("a rejected name must not reach the model")
++    };
++
++    assert_eq!(service.load_adapter(&root, "../escape", not_opened), Err(InvalidName));
++    assert_eq!(service.load_adapter(&root, "absent", not_opened), Err(Missing));
++    assert_eq!(service.load_adapter(&root, "static", not_opened), Err(Conflict));
++    assert_eq!(service.load_adapter(&root, "shared", not_opened), Err(Conflict));
++    #[cfg(unix)]
++    {
++        std::os::unix::fs::symlink(&file, root.join("link.safetensors")).unwrap();
++        assert_eq!(service.load_adapter(&root, "link", not_opened), Err(Missing));
++    }
++
++    assert_eq!(
++        service.load_adapter(&root, "new", |_| Err("bad weights")),
++        Err(Provider("bad weights"))
++    );
++    assert_eq!(
++        listings(&service.adapters()).iter().map(|l| &l.path[..]).collect::<Vec<_>>(),
++        [b"shared.safetensors".as_slice()]
++    );
++    service
++        .load_adapter(&root, "new", |path| {
++            assert_eq!(std::fs::read(path).unwrap(), b"test adapter");
++            Ok::<_, ()>(())
++        })
++        .unwrap();
++    assert_eq!(service.load_adapter(&root, "new", not_opened), Err(Conflict));
++    assert_eq!(
++        listings(&service.adapters()).iter().map(|l| &l.path[..]).collect::<Vec<_>>(),
++        [b"shared.safetensors".as_slice(), b"new.safetensors".as_slice()]
++    );
++    assert_eq!(service.default_adapters(), &[(b"static".to_vec(), 0.5)]);
++    std::fs::remove_dir_all(root).unwrap();
++}
++
+ /// A server that keeps what the launch says, in order.
+ #[derive(Default)]
+ struct Server {

@@ -92,6 +92,44 @@ gufo serve image \
 
 Compatible out of the box with [gufo-image-studio](https://github.com/accemlcc/gufo-image-studio) (`/v1/images/generations`, `/sdapi/v1/loras`, `/health`).
 
+### Load a LoRA without restarting the server
+
+Gufo 0.45.0 only registers image LoRAs at startup. To enable runtime
+registration, apply `patches/gufo-0.45.0-image-lora.patch` in a Gufo v0.45.0
+source checkout, then build Gufo with Krea 2 as shown above.
+
+```sh
+git apply /path/to/krea2-gufo-extension/patches/gufo-0.45.0-image-lora.patch
+```
+
+Start the rebuilt binary with the LoRA directory:
+
+```sh
+GUFO_IMAGE_LORA_DIR=/models/krea2-loras gufo serve image \
+  -m /path/to/Krea-2-Turbo -i 127.0.0.1 -p 8094
+```
+
+Place a trusted `darkbrush.safetensors` file directly in that directory, then
+register it by name:
+
+```sh
+curl --fail-with-body http://127.0.0.1:8094/sdapi/v1/load-lora \
+  -H 'Content-Type: application/json' -d '{"name":"darkbrush"}'
+curl --fail-with-body http://127.0.0.1:8094/v1/images/generations \
+  -H 'Content-Type: application/json' \
+  -d '{"prompt":"A cabin in a forest","size":"256x256","steps":2,"loras":[{"name":"darkbrush","scale":0.8}]}'
+```
+
+Registration returns `201` and adds the adapter to `GET /sdapi/v1/loras`.
+It does not apply the adapter by default. Use `"loras":[]` to generate
+without adapters. A duplicate name or filename returns `409`; a missing
+file returns `404`. To load a different file under the same name, restart
+the server. Runtime registrations do not survive a restart.
+
+The endpoint is disabled unless `GUFO_IMAGE_LORA_DIR` is set. Use a directory
+only trusted operators can write to, and restrict access to the load endpoint
+if you expose the server.
+
 ### Use ComfyUI safetensors without converting them
 
 Create `krea2_comfyui.json` in a separate model directory. Point it at your existing files with absolute paths or paths relative to that directory:
