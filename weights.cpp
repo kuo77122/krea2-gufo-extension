@@ -453,21 +453,23 @@ void Weights::Load(const std::filesystem::path& path, const std::string& prefix,
     return json::Value{};
   }();
   const auto* quant_layers = quant_metadata.find("layers");
-  const auto validate_convrot = [](const json::Value& marker,
-                                   std::string_view name) {
+  const auto read_rotation = [](const json::Value& marker,
+                                std::string_view name) {
     const auto* rotate = marker.find("convrot");
     const auto* group = marker.find("convrot_groupsize");
     const auto* full = marker.find("full_precision_matrix_mult");
+    const bool convrot = rotate && rotate->as_bool();
     if (marker.member_str("format") != "int8_tensorwise" ||
-        !rotate || !rotate->is_bool() || !rotate->as_bool() ||
-        !group || !group->is_number() || group->as_double() != 256 ||
+        (rotate && !rotate->is_bool()) ||
+        (convrot && (!group || !group->is_number() || group->as_double() != 256)) ||
         (full && (!full->is_bool() || full->as_bool())))
-      throw std::runtime_error("unsupported Krea 2 ConvRot format for " +
+      throw std::runtime_error("unsupported Krea 2 INT8 format for " +
                                std::string(name));
+    return convrot;
   };
   if (quant_layers)
     for (const auto& [layer, marker] : quant_layers->members()) {
-      validate_convrot(marker, layer);
+      (void)read_rotation(marker, layer);
       const auto* weight = lookup(layer + ".weight");
       if (!weight || weight->dtype != Dtype::kI8)
         throw std::runtime_error("missing Krea 2 ConvRot INT8 weight for " + layer);
@@ -500,11 +502,12 @@ void Weights::Load(const std::filesystem::path& path, const std::string& prefix,
                                  entry.name);
       continue;
     }
-    const bool convrot = remap_comfy_dit && entry.dtype == Dtype::kI8 &&
-                         entry.name.ends_with(".weight");
+    const bool int8 = remap_comfy_dit && entry.dtype == Dtype::kI8 &&
+                       entry.name.ends_with(".weight");
     const bool fp8 = comfy_text && entry.dtype == Dtype::kF8E4M3 &&
                      entry.name.ends_with(".weight");
-    if (!convrot && !fp8 && entry.dtype != Dtype::kBF16 && entry.dtype != Dtype::kF32)
+    if (!int8 && !fp8 && entry.dtype != Dtype::kBF16 &&
+        entry.dtype != Dtype::kF16 && entry.dtype != Dtype::kF32)
       throw std::runtime_error("unsupported Krea 2 weight dtype " +
                                std::string(safetensors::Name(entry.dtype)) +
                                " for " + entry.name);
@@ -512,28 +515,42 @@ void Weights::Load(const std::filesystem::path& path, const std::string& prefix,
       throw std::runtime_error(path.string() + ": " + entry.name +
                                ": tensor has no elements");
     Weight weight;
-    weight.bf16 = entry.dtype == safetensors::Dtype::kBF16;
-    if (convrot) {
+    weight.bf16 = entry.dtype == Dtype::kBF16;
+    weight.fp16 = entry.dtype == Dtype::kF16;
+    if (int8) {
       const auto layer = entry.name.substr(0, entry.name.size() - 7);
       const auto* marker = lookup(layer + ".comfy_quant");
       const auto* scales = lookup(layer + ".weight_scale");
       if (entry.shape.size() != 2 || entry.shape[0] < 256 ||
-          entry.shape[0] % 128 != 0 || entry.shape[1] == 0 ||
-          entry.shape[1] % 256 != 0 || lookup(layer + ".bias") ||
+          entry.shape[0] % 128 != 0 || entry.shape[1] < 64 ||
+          entry.shape[1] % 16 != 0 || lookup(layer + ".bias") ||
           !scales || scales->dtype != Dtype::kF32 ||
-          scales->shape != std::vector<std::uint64_t>{entry.shape[0], 1} ||
+          (!scales->shape.empty() &&
+           !(scales->shape.size() == 2 && scales->shape[0] == entry.shape[0] &&
+             scales->shape[1] == 1)) ||
           !marker || marker->dtype != Dtype::kU8 || marker->shape.size() != 1 ||
           marker->begin == marker->end ||
           (quant_layers && !quant_layers->find(layer)))
-        throw std::runtime_error("invalid Krea 2 ConvRot layout for " + entry.name);
+        throw std::runtime_error("invalid Krea 2 INT8 layout for " + entry.name);
       try {
-        validate_convrot(json::parse(std::string_view(
-                             payload + marker->begin, marker->end - marker->begin)),
-                         entry.name);
+        weight.convrot = read_rotation(json::parse(std::string_view(
+            payload + marker->begin, marker->end - marker->begin)), entry.name);
+        if (quant_layers && weight.convrot !=
+                                read_rotation(*quant_layers->find(layer), entry.name))
+          throw std::runtime_error("conflicting rotation metadata");
       } catch (const std::exception& error) {
         throw std::runtime_error(entry.name + ": " + error.what());
       }
-      weight.convrot_scales = payload + scales->begin;
+      if (weight.convrot && entry.shape[1] % 256 != 0)
+        throw std::runtime_error("invalid Krea 2 ConvRot group size for " + entry.name);
+      weight.int8_scales = payload + scales->begin;
+      weight.scalar_int8_scale = scales->shape.empty();
+      if (weight.scalar_int8_scale) {
+        float scale;
+        std::memcpy(&scale, weight.int8_scales, sizeof(scale));
+        if (!std::isfinite(scale) || scale <= 0)
+          throw std::runtime_error("invalid INT8 weight scale for " + entry.name);
+      }
     }
     if (fp8) {
       const auto layer = entry.name.substr(0, entry.name.size() - 7);

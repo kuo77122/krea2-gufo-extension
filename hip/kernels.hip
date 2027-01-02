@@ -1,4 +1,5 @@
 #include <hip/hip_bfloat16.h>
+#include <hip/hip_fp16.h>
 
 #include <algorithm>
 #include <bit>
@@ -73,18 +74,30 @@ __device__ float WaveTree(float* p) {
   return __shfl(sum, 0, 32);
 }
 
-__global__ void FloatToBf16(const float* x, B* y, std::size_t n) {
-  const auto i =
-      static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (i < n)
-    y[i] = Bf16(x[i]);
+template<class T>
+__device__ float WeightFloatValue(T x) {
+  return static_cast<float>(x);
 }
 
-__global__ void Bf16ToFloat(const B* x, float* y, std::size_t n) {
+template<>
+__device__ float WeightFloatValue(__half x) {
+  return __half2float(x);
+}
+
+template<class T>
+__global__ void FloatToBf16(const T* x, B* y, std::size_t n) {
   const auto i =
       static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (i < n)
-    y[i] = float(x[i]);
+    y[i] = Bf16(WeightFloatValue(x[i]));
+}
+
+template<class T>
+__global__ void WeightToFloat(const T* x, float* y, std::size_t n) {
+  const auto i =
+      static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i < n)
+    y[i] = WeightFloatValue(x[i]);
 }
 
 __global__ void ScaledE4M3ToBf16(const std::uint8_t* x, B* y,
@@ -112,7 +125,13 @@ __global__ void ExtractTemporalSlice(const T* src, B* dst, int k_t,
     return;
   const std::size_t pair = idx / hw;
   const int pos = static_cast<int>(idx % hw);
-  dst[idx] = Bf16(float(src[(pair * k_t + t_slice) * hw + pos]));
+  dst[idx] = Bf16(WeightFloatValue(src[(pair * k_t + t_slice) * hw + pos]));
+}
+
+__global__ void FillWeightScale(float* scales, float scale, int rows) {
+  const auto i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i < static_cast<unsigned>(rows))
+    scales[i] = scale;
 }
 
 __global__ void AddLoraResidual(B* out, const B* delta, float scale,
@@ -862,9 +881,9 @@ Runtime::Runtime(const Weights& weights, QuantMode quant)
     : pool_(std::make_shared<Pool>()), weights_(weights), quant_(quant) {
   if (quant == QuantMode::kInt8)
     for (const auto& [name, weight] : weights_.Group("transformer."))
-      if (weight->convrot_scales)
+      if (weight->int8_scales)
         throw std::invalid_argument(
-            "Krea 2 ConvRot is already INT8; omit --krea2-quant int8");
+            "Krea 2 checkpoint is already INT8; omit --krea2-quant int8");
   Check(hipStreamCreateWithFlags(&stream_, hipStreamNonBlocking));
   try {
     BlasCheck(hipblasCreate(&blas_));
@@ -970,7 +989,7 @@ Matrix Runtime::WeightFloat(std::string_view name) {
   if (auto it = float_weights_.find(name); it != float_weights_.end())
     return it->second;
   const auto& w = weights_.Get(name);
-  if (w.convrot_scales || w.fp8_scale)
+  if (w.int8_scales || w.fp8_scale)
     throw std::logic_error("cannot read quantized weight as float: " +
                            std::string(name));
   const int rows = w.shape.empty() ? 1 : w.shape[0];
@@ -979,15 +998,19 @@ Matrix Runtime::WeightFloat(std::string_view name) {
     elems *= static_cast<std::size_t>(d);
   const int cols = static_cast<int>(elems / rows);
   Matrix out = New(rows, cols * 2);
-  if (!w.bf16) {
+  if (!w.bf16 && !w.fp16) {
     UploadMapped(out.data, w.data, elems * 4);
   } else {
     auto tmp = Raw(elems * 2);
     UploadMapped(tmp.data, w.data, elems * 2);
-    Bf16ToFloat<<<Blocks(elems), 256, 0, stream_>>>(
-        Ptr(tmp), reinterpret_cast<float*>(out.data), elems);
+    auto* dst = reinterpret_cast<float*>(out.data);
+    if (w.fp16)
+      WeightToFloat<<<Blocks(elems), 256, 0, stream_>>>(
+          reinterpret_cast<const __half*>(tmp.data), dst, elems);
+    else
+      WeightToFloat<<<Blocks(elems), 256, 0, stream_>>>(Ptr(tmp), dst, elems);
+    Synchronize();
   }
-  Synchronize();
   weight_bytes_ += elems * 4;
   float_weights_.emplace(std::string(name), out);
   return out;
@@ -1025,12 +1048,13 @@ Runtime::StagedWeight Runtime::Stage(const krea2::Weight& w) {
     count *= static_cast<std::size_t>(d);
   if (count / rows > static_cast<std::size_t>(std::numeric_limits<int>::max()))
     throw std::runtime_error("Krea 2 weight exceeds matrix dimensions");
-  if (w.convrot_scales) {
+  if (w.int8_scales) {
     auto packed = Raw(count);
     auto scales = Raw(static_cast<std::size_t>(rows) * sizeof(float));
     packed.rows = rows;
     packed.cols = static_cast<int>(count / rows);
-    packed.packed = packed.int8 = packed.convrot = true;
+    packed.packed = packed.int8 = true;
+    packed.int8_input = w.convrot ? Int8Input::kConvRot : Int8Input::kComfy;
     packed.scale_owner = std::move(scales.owner);
     packed.scales = reinterpret_cast<float*>(scales.data);
     return {std::move(packed), Raw(count)};
@@ -1063,9 +1087,10 @@ bool Runtime::UploadGroup(std::string_view prefix) {
   for (const auto& [name, w] : weights_.Group(prefix)) {
     if (device_weights_.contains(name))
       continue;
-    const auto bytes = w->convrot_scales
+    const auto bytes = w->int8_scales
                            ? w->bytes * 2 + w->shape[0] * sizeof(float)
                            : w->fp8_scale ? w->bytes * 3
+                           : w->fp16 ? w->bytes * 2
                            : (w->bf16 ? w->bytes : w->bytes + w->bytes / 2);
     if (!staged.empty() &&
         bytes > kBatchBytes - std::min(staged_bytes, kBatchBytes))
@@ -1087,12 +1112,19 @@ Matrix Runtime::Store(std::string_view name, const krea2::Weight& w,
   Matrix m = std::move(target.m);
   const int rows = m.rows, cols = m.cols;
   const auto count = static_cast<std::size_t>(rows) * cols;
-  if (m.convrot) {
+  if (m.int8) {
     PackInt8(reinterpret_cast<const std::int8_t*>(target.raw.data),
              reinterpret_cast<std::int8_t*>(m.data), rows, cols, stream_);
     Check(hipGetLastError());
-    UploadMapped(m.scales, w.convrot_scales,
-                 static_cast<std::size_t>(rows) * sizeof(float));
+    if (w.scalar_int8_scale) {
+      float scale;
+      std::memcpy(&scale, w.int8_scales, sizeof(scale));
+      FillWeightScale<<<Blocks(rows), 256, 0, stream_>>>(m.scales, scale, rows);
+      Check(hipGetLastError());
+    } else {
+      UploadMapped(m.scales, w.int8_scales,
+                   static_cast<std::size_t>(rows) * sizeof(float));
+    }
     Synchronize();
     weight_bytes_ += m.byte_size();
     device_weights_.emplace(std::string(name), m);
@@ -1104,10 +1136,17 @@ Matrix Runtime::Store(std::string_view name, const krea2::Weight& w,
       if (w.bf16)
         ExtractTemporalSlice<<<Blocks(count), 256, 0, stream_>>>(
             Ptr(target.raw), Ptr(m), w.temporal_kernel, w.temporal_slice, hw, count);
+      else if (w.fp16)
+        ExtractTemporalSlice<<<Blocks(count), 256, 0, stream_>>>(
+            reinterpret_cast<const __half*>(target.raw.data), Ptr(m),
+            w.temporal_kernel, w.temporal_slice, hw, count);
       else
         ExtractTemporalSlice<<<Blocks(count), 256, 0, stream_>>>(
             reinterpret_cast<const float*>(target.raw.data), Ptr(m),
             w.temporal_kernel, w.temporal_slice, hw, count);
+    } else if (w.fp16) {
+      FloatToBf16<<<Blocks(count), 256, 0, stream_>>>(
+          reinterpret_cast<const __half*>(target.raw.data), Ptr(m), count);
     } else if (w.fp8_scale) {
       float scale;
       std::memcpy(&scale, w.fp8_scale, sizeof(scale));
@@ -1173,7 +1212,7 @@ void Runtime::MergeLoras(Matrix& weight, std::span<const LoraTerm> terms) {
   const auto n = weight.size();
   auto scratch = Raw(n * 4);
   auto* w = reinterpret_cast<float*>(scratch.data);
-  Bf16ToFloat<<<Blocks(n), 256, 0, stream_>>>(Ptr(weight), w, n);
+  WeightToFloat<<<Blocks(n), 256, 0, stream_>>>(Ptr(weight), w, n);
   for (const auto& term : terms) {
     const auto& patch = *term.patch;
     if (patch.base_row < 0 || patch.base_row + patch.rows > weight.rows ||
@@ -1219,7 +1258,7 @@ std::vector<std::string> Runtime::SetLoras(
   for (auto it = terms.begin(); it != terms.end();) {
     const auto& [name, layers] = *it;
     const auto& base = weights_.Get(name);
-    if (!base.convrot_scales) {
+    if (!base.int8_scales) {
       ++it;
       continue;
     }
@@ -1228,7 +1267,7 @@ std::vector<std::string> Runtime::SetLoras(
       const auto& p = *term.patch;
       if (p.magnitude.data || p.diff.data)
         throw std::invalid_argument(
-            "native ConvRot requires low-rank LoRA (no DoRA or dense diff): " + name);
+            "native INT8 requires low-rank LoRA (no DoRA or dense diff): " + name);
       if (p.base_row < 0 || p.base_row + p.rows > base.shape[0] ||
           p.cols != base.shape[1])
         throw std::logic_error("LoRA patch shape mismatch: " + name);
@@ -1314,10 +1353,10 @@ std::size_t Runtime::MissingBytes(std::string_view prefix) const {
   std::size_t bytes = 0;
   for (const auto& [name, w] : weights_.Group(prefix))
     if (!device_weights_.contains(name))
-      bytes += w->convrot_scales
+      bytes += w->int8_scales
                    ? w->bytes + w->shape[0] * sizeof(float)
                    : w->fp8_scale ? w->bytes * 2
-                   : w->bytes / (w->temporal_kernel * (w->bf16 ? 1 : 2));
+                   : w->bytes / (w->temporal_kernel * ((w->bf16 || w->fp16) ? 1 : 2));
   return bytes;
 }
 
@@ -1348,11 +1387,11 @@ Matrix Runtime::PackedInput(const Matrix& x) {
   return packed_input_;
 }
 
-Matrix Runtime::PackedInt8Input(const Matrix& x, bool convrot) {
+Matrix Runtime::PackedInt8Input(const Matrix& x, Int8Input format) {
   if (x.packed)
     throw std::logic_error("Krea 2 INT8 projection requires row-major BF16 input");
   if (int8_source_.data != x.data || int8_source_.rows != x.rows ||
-      int8_source_.cols != x.cols || int8_input_.convrot != convrot) {
+      int8_source_.cols != x.cols || int8_input_.int8_input != format) {
     auto qbuf = Raw(x.size());
     auto sbuf = Raw(static_cast<std::size_t>(x.rows) * sizeof(float));
     Matrix q;
@@ -1364,14 +1403,18 @@ Matrix Runtime::PackedInt8Input(const Matrix& x, bool convrot) {
     q.cols = x.cols;
     q.packed = true;
     q.int8 = true;
-    q.convrot = convrot;
+    q.int8_input = format;
     auto* output = reinterpret_cast<std::int8_t*>(q.data);
-    if (convrot) {
-      auto rotated = New(x.rows, x.cols);
-      RotateConvRot256(x.data, rotated.data, x.rows, x.cols, stream_);
-      QuantizePackConvRot(rotated.data, output, q.scales, x.rows, x.cols, stream_);
-    } else {
+    if (format == Int8Input::kLegacy) {
       QuantizePackInt8(x.data, output, q.scales, x.rows, x.cols, stream_);
+    } else {
+      Matrix rotated;
+      if (format == Int8Input::kConvRot) {
+        rotated = New(x.rows, x.cols);
+        RotateConvRot256(x.data, rotated.data, x.rows, x.cols, stream_);
+      }
+      QuantizePackComfyInt8(rotated.data ? rotated.data : x.data, output,
+                            q.scales, x.rows, x.cols, stream_);
     }
     int8_source_ = x;
     int8_input_ = std::move(q);
@@ -1388,7 +1431,7 @@ void Runtime::Matmul(const Matrix& x, const Matrix& w, Matrix& output,
   if (w.int8) {
     if (bias)
       throw std::logic_error("Krea 2 INT8 projection does not support bias");
-    const auto qx = PackedInt8Input(x, w.convrot);
+    const auto qx = PackedInt8Input(x, w.int8_input);
     if (!DenseInt8(reinterpret_cast<const std::int8_t*>(w.data), w.scales,
                    reinterpret_cast<const std::int8_t*>(qx.data), qx.scales,
                    output.data, x.rows, w.rows, x.cols, stream_))
@@ -1444,7 +1487,7 @@ Matrix Runtime::Linear(const Matrix& x, const std::string& name) {
     bias = Weight(name + ".bias");
   Matmul(x, w, out, bias.data ? &bias : nullptr,
          weights_.Get(weight_name).shape.size() > 2);
-  if (w.convrot)
+  if (w.int8_input != Int8Input::kLegacy)
     ApplyResidualLoras(x, out, weight_name);
   return out;
 }
@@ -1453,14 +1496,15 @@ Matrix Runtime::GatedLinear(const Matrix& x, const std::string& gate,
                             const std::string& up) {
   const auto gate_weight = gate + ".weight", up_weight = up + ".weight";
   const auto g = Weight(gate_weight), u = Weight(up_weight);
-  if (!g.packed || !u.packed || g.int8 != u.int8 || g.convrot != u.convrot ||
+  if (!g.packed || !u.packed || g.int8 != u.int8 ||
+      g.int8_input != u.int8_input ||
       g.rows != u.rows ||
       g.cols != u.cols || x.cols != g.cols)
     throw std::logic_error("Krea 2 gated projection contract mismatch");
   auto out = New(x.rows, g.rows);
   if (g.int8) {
-    if (g.convrot && (residual_loras_.contains(gate_weight) ||
-                      residual_loras_.contains(up_weight))) {
+    if (g.int8_input != Int8Input::kLegacy &&
+        (residual_loras_.contains(gate_weight) || residual_loras_.contains(up_weight))) {
       auto gates = New(x.rows, g.rows), ups = New(x.rows, u.rows);
       Matmul(x, g, gates);
       Matmul(x, u, ups);
@@ -1471,7 +1515,7 @@ Matrix Runtime::GatedLinear(const Matrix& x, const std::string& gate,
       Check(hipGetLastError());
       return out;
     }
-    const auto qx = PackedInt8Input(x, g.convrot);
+    const auto qx = PackedInt8Input(x, g.int8_input);
     if (!DenseSwiGluInt8(reinterpret_cast<const std::int8_t*>(g.data), g.scales,
                          reinterpret_cast<const std::int8_t*>(u.data), u.scales,
                          reinterpret_cast<const std::int8_t*>(qx.data),
@@ -1748,7 +1792,7 @@ Matrix Runtime::Attention(const Matrix& q, const Matrix& k, const Matrix& v,
 
   auto oh = New(q.rows, heads * dim);
   auto vf = Raw(vh.size() * 4), of = Raw(oh.size() * 4);
-  Bf16ToFloat<<<Blocks(vh.size()), 256, 0, stream_>>>(
+  WeightToFloat<<<Blocks(vh.size()), 256, 0, stream_>>>(
       Ptr(vh), reinterpret_cast<float*>(vf.data), vh.size());
   const int tile = std::min(128, q.rows);
   auto scores = Raw(static_cast<std::size_t>(heads) * tile * k.rows * 4);

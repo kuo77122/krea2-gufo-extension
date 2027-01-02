@@ -49,7 +49,7 @@ __device__ float ReduceMax256(float val, float* shared) {
 // Per-row symmetric INT8 quantization + PackDense16 layout:
 // input[rows, cols] (BF16) -> output[cols/16, rows, 16] (int8) + scales[rows] (FP32).
 // cols must be a multiple of 16.
-template<bool ConvRot>
+template<bool Comfy>
 __global__ void QuantizePackInt8Kernel(const B* input, std::int8_t* output,
                                        float* scales, int rows, int cols) {
   __shared__ float scratch[256];
@@ -62,10 +62,10 @@ __global__ void QuantizePackInt8Kernel(const B* input, std::int8_t* output,
     amax = fmaxf(amax, fabsf(float(row_ptr[c])));
   amax = ReduceMax256(amax, scratch);
 
-  const float scale = ConvRot ? fmaxf(amax / 127.0F, 1e-30F)
+  const float scale = Comfy ? fmaxf(amax / 127.0F, 1e-30F)
                              : (amax > 1e-8F ? amax / 127.0F : 1.0F);
   const float inv_scale = amax > 1e-8F ? (127.0F / amax) : 0.0F;
-  const float rounded_scale = ConvRot ? float(Bf16(scale)) : 1.0F;
+  const float rounded_scale = Comfy ? float(Bf16(scale)) : 1.0F;
   if (tid == 0)
     scales[row] = scale;
 
@@ -78,10 +78,10 @@ __global__ void QuantizePackInt8Kernel(const B* input, std::int8_t* output,
     const B* src = row_ptr + kb * 16;
 #pragma unroll
     for (int i = 0; i < 16; ++i) {
-      const float value = ConvRot ? float(Bf16(float(src[i]) / rounded_scale))
+      const float value = Comfy ? float(Bf16(float(src[i]) / rounded_scale))
                                  : float(src[i]) * inv_scale;
       float v = rintf(value);
-      v = fminf(127.0F, fmaxf(ConvRot ? -128.0F : -127.0F, v));
+      v = fminf(127.0F, fmaxf(Comfy ? -128.0F : -127.0F, v));
       pack.q[i] = static_cast<std::int8_t>(v);
     }
     *reinterpret_cast<uint4*>(output + static_cast<std::size_t>(kb) * rows * 16 +
@@ -277,7 +277,7 @@ void RotateConvRot256(const std::uint16_t* input, std::uint16_t* output,
                                              reinterpret_cast<B*>(output));
 }
 
-void QuantizePackConvRot(const std::uint16_t* input, std::int8_t* output,
+void QuantizePackComfyInt8(const std::uint16_t* input, std::int8_t* output,
                          float* scales, int rows, int cols, hipStream_t stream) {
   QuantizePackInt8Kernel<true><<<rows, 256, 0, stream>>>(
       reinterpret_cast<const B*>(input), output, scales, rows, cols);

@@ -95,7 +95,7 @@ void Verify(int rows, int channels) {
   raw.Upload(up);
   khip::PackInt8(raw.data, u.data, channels, cols, nullptr);
   khip::RotateConvRot256(x.data, rotated.data, rows, cols, nullptr);
-  khip::QuantizePackConvRot(rotated.data, a.data, x_scale.data, rows, cols, nullptr);
+  khip::QuantizePackComfyInt8(rotated.data, a.data, x_scale.data, rows, cols, nullptr);
   if (!khip::DenseInt8(g.data, w_scale.data, a.data, x_scale.data, y.data,
                       rows, channels, cols, nullptr) ||
       !khip::DenseSwiGluInt8(g.data, w_scale.data, u.data, u_scale.data, a.data,

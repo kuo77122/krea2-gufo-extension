@@ -39,8 +39,8 @@ void PackInt8(const std::int8_t* input, std::int8_t* output, int rows,
               int cols, hipStream_t stream);
 void RotateConvRot256(const std::uint16_t* input, std::uint16_t* output,
                       int rows, int cols, hipStream_t stream);
-void QuantizePackConvRot(const std::uint16_t* input, std::int8_t* output,
-                         float* scales, int rows, int cols, hipStream_t stream);
+void QuantizePackComfyInt8(const std::uint16_t* input, std::int8_t* output,
+                          float* scales, int rows, int cols, hipStream_t stream);
 bool DenseInt8(const std::int8_t* weights, const float* w_scales,
                const std::int8_t* input, const float* x_scales,
                std::uint16_t* output, int rows, int channels, int inner,
@@ -80,6 +80,8 @@ void LoraLowRank(hipblasHandle_t blas, float* weight, const float* up,
 void LoraDora(float* weight, const float* delta, const float* magnitude,
               int rows, int cols, float strength, hipStream_t stream);
 
+enum class Int8Input { kLegacy, kComfy, kConvRot };
+
 struct Matrix {
   std::shared_ptr<void> owner;
   std::uint16_t* data{nullptr};
@@ -89,7 +91,7 @@ struct Matrix {
   int cols{0};
   bool packed{false};
   bool int8{false};
-  bool convrot{false};
+  Int8Input int8_input{Int8Input::kLegacy};
   std::size_t size() const { return static_cast<std::size_t>(rows) * cols; }
   std::size_t byte_size() const {
     return size() * (int8 ? 1U : 2U) +
@@ -236,7 +238,7 @@ private:
   };
   Matrix Raw(std::size_t bytes);
   Matrix PackedInput(const Matrix& x);
-  Matrix PackedInt8Input(const Matrix& x, bool convrot);
+  Matrix PackedInt8Input(const Matrix& x, Int8Input format);
   void UploadMapped(void* device, const void* host, std::size_t bytes);
   StagedWeight Stage(const krea2::Weight& w);
   bool UploadGroup(std::string_view prefix);

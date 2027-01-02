@@ -146,7 +146,7 @@ Create `krea2_comfyui.json` in a separate model directory. Point it at your exis
 
 Run `gufo serve image -m /path/to/model-directory -i 127.0.0.1 -p 8094`. Use the Qwen3-VL tokenizer from your ComfyUI checkout, or the matching `tokenizer.json`. The model field selects Turbo or Raw defaults; set it to match the checkpoint.
 
-Gufo detects ConvRot INT8 from the DiT tensors. Omit `--krea2-quant int8`, which quantizes a floating-point DiT. Qwen FP8 weights load as BF16 for execution. Standard low-rank LoRAs can stack per image without changing the INT8 base. Gufo rejects DoRA and dense-diff patches targeting INT8 weights; the Diffusers path still supports them.
+Gufo detects ConvRot and unrotated `int8_tensorwise` projections from the DiT tensors. Both keep their original INT8 weights for matrix multiplication. Omit `--krea2-quant int8`, which quantizes a floating-point DiT. Non-quantized FP16 DiT weights and scaled FP8 Qwen weights load into the existing BF16 execution path; FP32 normalization and modulation reads preserve the original FP16 values. Standard low-rank LoRAs can stack per image without changing the INT8 base. Gufo rejects DoRA and dense-diff patches targeting INT8 weights; the Diffusers path still supports them.
 
 ### Beta schedule and ER SDE
 

@@ -29,9 +29,11 @@ struct Weight {
   std::size_t bytes{0};
   std::uint32_t file{0};
   bool bf16{false};
-  // Non-null only for native group-256 ConvRot INT8 weights. The scales
-  // are [out, 1] F32 in the same mapped file; the address need not be aligned.
-  const char* convrot_scales{nullptr};
+  bool fp16{false};
+  // Native INT8 scales: scalar or [out, 1] F32 in the mapped file.
+  const char* int8_scales{nullptr};
+  bool scalar_int8_scale{false};
+  bool convrot{false};
   const char* fp8_scale{nullptr};
   /// For VAE 3D causal conv weights [C_out, C_in, k_t, k_h, k_w] at T=1:
   /// we collapse the temporal axis by picking slice `temporal_slice` (k_t - 1).
